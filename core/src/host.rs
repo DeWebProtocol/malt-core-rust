@@ -59,7 +59,7 @@ pub fn verify(request: &[u8], response: &[u8]) -> Result<()> {
 pub fn prepare(data: &[u8]) -> Result<Vec<u8>> {
     let state = decode(data)?;
     Work::inputs(&[data])?.state(&state)?;
-    encode(&Writer::build(state)?.export())
+    Writer::build(state)?.export().encode()
 }
 pub fn update(base: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     let mut work = Work::inputs(&[base, data])?;
@@ -67,7 +67,7 @@ pub fn update(base: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     work.candidate(&c)?;
     let state = decode(data)?;
     work.state(&state)?;
-    encode(&c.import()?.update(state)?.export())
+    c.import()?.update(state)?.export().encode()
 }
 pub fn validate_batch(data: &[u8]) -> Result<String> {
     Work::inputs(&[data])?.batch(data)?.validate()
@@ -105,7 +105,7 @@ impl Computer {
         encode(&self.0.apply(handle, &delta)?)
     }
     pub fn export(&self, handle: &str) -> Result<Vec<u8>> {
-        encode(&self.0.get(handle)?.export())
+        self.0.get(handle)?.export().encode()
     }
     pub fn discard(&mut self, handle: &str) -> Result<()> {
         self.0.discard(handle)

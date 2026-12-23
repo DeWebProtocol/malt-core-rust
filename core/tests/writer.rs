@@ -29,6 +29,28 @@ fn batch_binding() {
             durable_boundary: "test".into(),
         };
         receipt.validate(&b).unwrap();
+        let mut stale = b.clone();
+        stale.candidates[0].state.entries[0].target = corpus["batches"][i]["stale_target"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let raw = json::encode(&stale).unwrap();
+        assert!(host::validate_batch(&raw).is_err());
+        assert!(receipt.validate(&stale).is_err());
+        let ack = Receipt {
+            digest: corpus["batches"][i]["stale_digest"]
+                .as_str()
+                .unwrap()
+                .into(),
+            ..receipt.clone()
+        };
+        assert_eq!(
+            host::validate_receipt(&raw, &json::encode(&ack).unwrap()).unwrap(),
+            b.root
+        );
+        stale.candidates[0].nodes[0].cells.pop();
+        assert!(stale.digest().is_err());
         b.transaction_id.push('0');
         assert!(receipt.validate(&b).is_err());
         b.candidates[0].nodes[0].cells.swap(0, 1);

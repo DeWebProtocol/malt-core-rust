@@ -62,7 +62,10 @@ func main() {
 		for _, policy := range []tree.RangePolicy{{}, {CanCommit: true, MaxExtraPositions: 10000, CommitAt: 1}, {CanCommit: true, MaxExtraPositions: 10000, WholeList: true}, {ReusePage: true}} {
 			hybrid = append(hybrid, must(protocol.ProveHybridRange(context.Background(), e, q, nodes, policy)))
 		}
-		out = append(out, map[string]any{"hybrid": hybrid, "root": must(root.CommitmentBytes(p)), "proof": proof, "batch_digest": must(b.Digest())})
+		digest := must(b.Digest())
+		// A receipt can bind a structurally valid batch even when its materialization is stale.
+		b.Candidates[0].State.Entries[0].Target = lr
+		out = append(out, map[string]any{"hybrid": hybrid, "root": must(root.CommitmentBytes(p)), "proof": proof, "batch_digest": digest, "stale_digest": must(b.Digest()), "stale_target": lr.String()})
 	}
 	var corpus struct {
 		Vectors []struct {

@@ -34,7 +34,9 @@ The caller chooses a trusted Root and exact query independently. Treat
 materialized vectors, prepared openings and decoded results as untrusted.
 Call `query::verify` or `wire::verify` before using an answer. A verified
 absence can stop an explicit path early. A missing physical node is an error.
-Candidates and receipts carry operational data. Authorization, durable
+Use `Candidate::encode` to enforce both decoded and wire size limits.
+`Receipt::validate` binds the acknowledgement to the structural batch digest.
+Call `Batch::validate` separately to check every materialization. Authorization, durable
 transactions, publication and acceptance of a new Root stay with the host.
 
 ## Checks

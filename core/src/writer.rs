@@ -87,19 +87,50 @@ fn canonical(s: &str) -> Result<Cid> {
     Ok(c)
 }
 impl Candidate {
-    pub fn import(&self) -> Result<Writer> {
+    fn validate_structure(&self) -> Result<Cid> {
         require(
             self.profile == CANDIDATE && !self.nodes.is_empty(),
             "invalid candidate",
         )?;
         let root: Cid = self.root.parse()?;
         require(
-            root.checked()?.0 == self.state.descriptor,
+            root.root()?.0 == self.state.descriptor,
             "candidate descriptor mismatch",
         )?;
         if !self.previous.is_empty() {
             self.previous.parse::<Cid>()?.root()?;
         }
+        let width = self.state.descriptor.vc_profile.slots();
+        require(
+            self.nodes
+                .iter()
+                .all(|n| !n.reference.is_empty() && n.cells.len() == width)
+                && self.state.entries.iter().all(|e| !e.label.is_empty()),
+            "invalid candidate vector or label",
+        )?;
+        Ok(root)
+    }
+    fn reserve_storage(&self, budget: &mut query::Budget) -> Result<()> {
+        require(self.state.entries.len() <= 1 << 20, "too many entries")?;
+        for entry in &self.state.entries {
+            budget.reserve(0, 24 + entry.label.len())?;
+        }
+        for node in &self.nodes {
+            budget.reserve(0, 48 + node.reference.len() + 24 * node.cells.len())?;
+            for cell in node.cells.iter().flatten() {
+                budget.reserve(0, cell.0.len())?;
+            }
+        }
+        Ok(())
+    }
+    /// Check candidate shape and decoded storage before allocating the wire output.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate_structure()?;
+        self.reserve_storage(&mut query::Budget::default())?;
+        json::encode(self)
+    }
+    pub fn import(&self) -> Result<Writer> {
+        let root = self.validate_structure()?;
         let mut w = Writer::build(self.state.clone())?;
         require(
             root == w.root && self.nodes.len() == w.nodes.0.len(),
@@ -359,8 +390,8 @@ pub struct Receipt {
     pub durable_boundary: String,
 }
 impl Batch {
-    /// Validate every closed materialization and dependency before exposing the digest.
-    pub fn validate(&self) -> Result<String> {
+    /// Bind the structurally valid batch without attesting to its materialization.
+    pub fn digest(&self) -> Result<String> {
         require(
             self.profile == BATCH
                 && (1..=128).contains(&self.transaction_id.len())
@@ -397,14 +428,23 @@ impl Batch {
                     "candidate dependency order",
                 )?
             }
-            c.import()?;
+            c.validate_structure()?;
         }
         let mut digest = Sha256::new().chain_update(BATCH).chain_update([0]);
         serde_json::to_writer(&mut digest, self).map_err(|_| "batch encoding")?;
         Ok(hex::encode(digest.finalize()))
     }
+    /// Validate every closed materialization and dependency before exposing the digest.
+    pub fn validate(&self) -> Result<String> {
+        let digest = self.digest()?;
+        for c in &self.candidates {
+            c.import()?;
+        }
+        Ok(digest)
+    }
 }
 impl Receipt {
+    /// Check the acknowledgement only. Use Batch::validate for the materializations.
     pub fn validate(&self, batch: &Batch) -> Result<Cid> {
         require(
             self.profile == RECEIPT
@@ -412,7 +452,7 @@ impl Receipt {
                 && self.base == batch.base
                 && self.root == batch.root
                 && !self.durable_boundary.trim().is_empty()
-                && self.digest == batch.validate()?,
+                && self.digest == batch.digest()?,
             "receipt mismatch",
         )?;
         canonical(&self.root)
@@ -478,4 +518,35 @@ impl Session {
         self.writers.clear();
         self.used = 0
     }
+}
+
+#[test]
+fn candidate_storage_charges_entries_references_and_cells() {
+    let mut state = State::new(Descriptor::map(Profile::Ipa256));
+    state.insert(b"x", Cid::raw(b"target"));
+    let candidate = Writer::build(state).unwrap().export();
+    let node = &candidate.nodes[0];
+    let used = 24
+        + 1
+        + 48
+        + node.reference.len()
+        + 24 * 256
+        + node
+            .cells
+            .iter()
+            .flatten()
+            .map(|c| c.0.len())
+            .sum::<usize>();
+    for remaining in [used, used - 1] {
+        let mut budget = query::Budget::default();
+        budget.reserve(0, MAX_BYTES - remaining).unwrap();
+        assert_eq!(
+            candidate.reserve_storage(&mut budget).is_ok(),
+            remaining == used
+        );
+    }
+    assert_eq!(
+        json::decode::<Candidate>(&candidate.encode().unwrap()).unwrap(),
+        candidate
+    );
 }
