@@ -1,6 +1,6 @@
 [workspace]
-members = ["reference/kzg-native", "reference/kzg-wasm", "reference/prooflist-wasm"]
-default-members = ["reference/kzg-native"]
+members = ["core", "reference/kzg-native", "reference/kzg-wasm", "reference/prooflist-wasm"]
+default-members = ["core", "reference/kzg-native"]
 resolver = "2"
 
 [workspace.package]

@@ -1,0 +1,23 @@
+[package]
+name = "malt-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ark-bls12-381.workspace = true
+ark-ec.workspace = true
+ark-ff.workspace = true
+ark-serialize.workspace = true
+ark-ed-on-bls12-381-bandersnatch = "=0.5.0"
+sha2.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_repr = "0.1"
+base64 = "0.22"
+multibase = "0.9"
+hex = "0.4"
+
+[[example]]
+name = "conformance"
+crate-type = ["cdylib"]

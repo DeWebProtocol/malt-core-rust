@@ -1,35 +1,76 @@
 # MALT Core Rust
 
-This workspace preserves the KZG4096 and Map proof experiments used to start
-the Rust port. These are test-only references. Keep production verification
-and publication on the existing Core implementation until the full protocol
-has conformance coverage.
+The [malt-core crate](core) builds and verifies authenticated Maps, sparse
+Lists and object graphs on native Rust and wasm32. The current interoperability
+target is [Go Core at 58e5376](https://github.com/DeWebProtocol/malt-core/tree/58e537695e8c009793f77a2d66f6c15156f6b7d6).
+The crate is unpublished. Keep production deployments on their existing pins
+pending independent review and consumer testing.
 
-| Directory | What it exercises |
+## First query
+
+Run `cargo run --locked --release -p malt-core --example basic` from this
+workspace. The [example](core/examples/basic.rs) commits one document, proves
+its binding and verifies the compact response against the original request.
+For local development in another Rust crate, point the dependency at the
+`core` directory of this checkout.
+
+```toml
+[dependencies]
+malt-core = { path = "../malt-core-rust/core" }
+```
+
+| Task | Rust API |
 | --- | --- |
-| [kzg-native](reference/kzg-native) | Sparse single-index openings with rust-kzg and blst. The integration test also commits and verifies. |
-| [kzg-wasm](reference/kzg-wasm) | Independent KZG opening checks with arkworks, up to 128 records per call. |
-| [prooflist-wasm](reference/prooflist-wasm) | Parsing and verifying successful Map paths, including an intermediate collision. |
-| [tests](tests) | Public setup parameters, synthetic Go vectors and a Node.js WASM test. |
+| Select V=0 Root, derivation and VC profile | `Descriptor::{map,direct_map,list}`, `Profile::{Kzg4096,Ipa256}`, `Cid`, `NodeRef` |
+| Commit and open vectors | `Profile::{commit,replace,prepare,prove,verify,batch_prove,batch_verify}` |
+| Build, load and recover one tree | `tree::{State,Lookup,Updater,Nodes,snapshot}`, `encoded::Encoded` |
+| Resolve paths, prove presence, absence and ranges | `query::{Request,execute,execute_with_roots,verify,read_metadata,RangeVerifier}` |
+| Transfer and verify evidence | `wire::{encode,decode,verify}`, `hybrid::{Policy,prove,verify}` |
+| Retain branches, export and import candidates | `writer::{Writer,Session,Delta,Candidate,Batch,Receipt}` |
+| Commit objects and collect changes in dependency order | `object::{Graph,GraphDelta}` |
+| Integrate native and WASM hosts | `host::Computer`, `host::{prepare,update,execute,verify,validate_batch,validate_receipt}`, `json::SCHEMAS` |
 
-## Reproduce the checks
+The caller chooses a trusted Root and exact query independently. Treat
+materialized vectors, prepared openings and decoded results as untrusted.
+Call `query::verify` or `wire::verify` before using an answer. A verified
+absence can stop an explicit path early. A missing physical node is an error.
+Candidates and receipts carry operational data. Authorization, durable
+transactions, publication and acceptance of a new Root stay with the host.
 
-Use Rust 1.92.0, Git, a native C toolchain and Node.js 24. Run from the
-repository root with the default Cargo output directory. The initial fetch
-needs access to GitHub and crates.io. No Go checkout or npm install is needed.
+## Checks
+
+Use Rust 1.92.0, Git, a native C toolchain and Node.js 24. The initial fetch
+needs GitHub and crates.io. Run from the repository root with the default
+Cargo output directory. The frozen checks require no Go checkout or npm install.
 
 ```sh
 rustup target add wasm32-unknown-unknown
-export CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4
+export CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4 RUST_TEST_THREADS=4
+cargo fmt -p malt-core --check
+cargo clippy --locked -p malt-core --all-targets -- -D warnings
 cargo test --locked --release
-cargo test --locked --release --features bgmw
+cargo build --locked --release --target wasm32-unknown-unknown -p malt-core --example conformance
+node --test tests/core-wasm.mjs
+```
+
+The default workspace members are the crate and the original native reference.
+The WASM example runs the Go authentication corpus and a writer round trip
+inside Node. It exports only test functions. Browser Workers and release
+artifacts belong in malt-ts.
+
+## Original experiments
+
+The [native reference](reference/kzg-native) compares 36 openings against
+Go and rust-kzg. The [opening](reference/kzg-wasm) and
+[path](reference/prooflist-wasm) experiments cover 128 openings and 48 paths.
+To check the optional fixed-base profile and browser references separately, run
+
+```sh
+cargo test --locked --release -p malt-reference-kzg-native --features bgmw
 cargo build --locked --release --target wasm32-unknown-unknown \
   -p malt-reference-kzg-wasm -p malt-reference-prooflist-wasm
 node --test tests/wasm.mjs
 ```
 
-The default workspace member is the native crate. Each native run compares
-36 cases with Go output and the upstream prover. The Node tests load the two
-freshly built modules and check 128 openings and 48 paths, both whole and
-layer by layer. See [migration notes](docs/migration.md) for scope, provenance
-and the missing protocol cases.
+See [migration notes](docs/migration.md) for compatibility evidence,
+fixture provenance, integration limits and reproduction instructions.

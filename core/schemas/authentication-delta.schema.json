@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://malt.dev/schemas/authentication-delta.schema.json",
+  "title": "Retained writer typed delta",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "profile",
+    "changes"
+  ],
+  "properties": {
+    "profile": {
+      "const": "malt.authentication-delta/2"
+    },
+    "changes": {
+      "type": "array",
+      "maxItems": 1048576,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "label"
+        ],
+        "properties": {
+          "label": {
+            "$ref": "authentication.schema.json#/$defs/label"
+          },
+          "before": {
+            "type": "string",
+            "minLength": 1
+          },
+          "after": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "before"
+            ]
+          },
+          {
+            "required": [
+              "after"
+            ]
+          }
+        ]
+      }
+    },
+    "count": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    },
+    "payload_cid": {
+      "type": "string",
+      "description": "Omit to preserve; empty string clears the root payload; otherwise a CID."
+    }
+  }
+}

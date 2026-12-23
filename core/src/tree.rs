@@ -1,0 +1,414 @@
+//! Immutable authenticated vectors, with caller-owned storage.
+use crate::{
+    commitment::Cells,
+    json::{binary, decimal},
+    *,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, sync::Arc};
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    #[serde(with = "binary")]
+    pub label: Vec<u8>,
+    pub target: Cid,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct State {
+    pub descriptor: Descriptor,
+    pub entries: Vec<Entry>,
+    pub payload_cid: Option<Cid>,
+    // Go's normalized batch digest distinguishes absent/null entries from [].
+    pub(crate) null_entries: bool,
+}
+impl Serialize for State {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = s.serialize_struct("State", 3)?;
+        out.serialize_field("descriptor", &self.descriptor)?;
+        out.serialize_field(
+            "entries",
+            &(!self.null_entries || !self.entries.is_empty()).then_some(&self.entries),
+        )?;
+        out.serialize_field("payload_cid", &self.payload_cid)?;
+        out.end()
+    }
+}
+impl<'de> Deserialize<'de> for State {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            descriptor: Descriptor,
+            entries: Option<Vec<Entry>>,
+            payload_cid: Option<Cid>,
+        }
+        let raw = Raw::deserialize(d)?;
+        Ok(Self {
+            descriptor: raw.descriptor,
+            null_entries: raw.entries.is_none(),
+            entries: raw.entries.unwrap_or_default(),
+            payload_cid: raw.payload_cid,
+        })
+    }
+}
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Metadata {
+    #[serde(with = "decimal")]
+    pub count: u64,
+    pub payload_cid: Option<Cid>,
+}
+impl Metadata {
+    pub fn cell(&self) -> Vec<u8> {
+        let mut data = vec![4];
+        data.extend(self.count.to_be_bytes());
+        if let Some(cid) = &self.payload_cid {
+            data.extend(cid.bytes())
+        }
+        data
+    }
+    pub fn parse(cell: &[u8]) -> Result<Self> {
+        require(cell.len() >= 9 && cell[0] == 4, "invalid List metadata")?;
+        Ok(Self {
+            count: u64::from_be_bytes(cell[1..9].try_into().unwrap()),
+            payload_cid: if cell.len() == 9 {
+                None
+            } else {
+                Some(Cid::from_bytes(&cell[9..])?)
+            },
+        })
+    }
+}
+pub fn leaf(layout: Layout, label: &[u8], cid: &Cid) -> Vec<u8> {
+    let mut v = match layout {
+        Layout::Map => {
+            let mut v = vec![1];
+            uint(&mut v, label.len() as u64);
+            v.extend(label);
+            v
+        }
+        Layout::List => vec![3],
+    };
+    v.extend(cid.bytes());
+    v
+}
+pub(crate) fn parse_map(cell: &[u8]) -> Result<(&[u8], Cid)> {
+    let mut data = cell.strip_prefix(&[1]).ok_or("expected Map leaf")?;
+    let n = usize::try_from(read_uint(&mut data)?).map_err(|_| "oversized Map label")?;
+    require(n > 0 && n < data.len(), "invalid Map label")?;
+    Ok((&data[..n], Cid::from_bytes(&data[n..])?))
+}
+impl NodeRef {
+    pub(crate) fn child(&self, cell: &[u8]) -> Result<Self> {
+        require(
+            cell.len() == 1 + self.profile.width() && cell[0] == 2,
+            "invalid child reference",
+        )?;
+        Ok(Self {
+            commitment: cell[1..].to_vec(),
+            ..*self
+        })
+    }
+    pub fn validate(&self, cells: &Cells) -> Result<()> {
+        check_cells(self, cells, &mut MAX_BYTES.clone())?;
+        require(
+            self.profile.commit(cells)? == self.commitment,
+            "incorrect vector commitment",
+        )
+    }
+}
+pub(crate) fn check_cells(r: &NodeRef, cells: &Cells, budget: &mut usize) -> Result<()> {
+    require(cells.len() == r.profile.slots(), "invalid vector width")?;
+    *budget = budget.checked_sub(24 * cells.len()).ok_or("node budget")?;
+    for (slot, c) in cells.iter().enumerate() {
+        *budget = budget.checked_sub(c.len()).ok_or("node budget")?;
+        match c.first() {
+            None => (),
+            Some(1) if r.layout == Layout::Map => {
+                parse_map(c)?;
+            }
+            Some(2) => {
+                r.child(c)?;
+            }
+            Some(3) if r.layout == Layout::List => {
+                Cid::from_bytes(&c[1..])?;
+            }
+            Some(4) if r.layout == Layout::List && slot == 0 => {
+                Metadata::parse(c)?;
+            }
+            _ => return Err("invalid node cell"),
+        }
+    }
+    Ok(())
+}
+pub trait Lookup {
+    fn get_node(&self, key: &NodeRef) -> Result<Arc<Cells>>;
+}
+pub trait Updater {
+    fn put_node(&mut self, key: NodeRef, cells: Arc<Cells>) -> Result<()>;
+}
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Nodes(pub HashMap<NodeRef, Arc<Cells>>);
+impl Lookup for Nodes {
+    fn get_node(&self, key: &NodeRef) -> Result<Arc<Cells>> {
+        self.0
+            .get(key)
+            .cloned()
+            .ok_or("missing authentication node")
+    }
+}
+impl Updater for Nodes {
+    fn put_node(&mut self, key: NodeRef, cells: Arc<Cells>) -> Result<()> {
+        if let Some(old) = self.0.get(&key) {
+            return require(*old == cells, "conflicting materialization");
+        }
+        self.0.insert(key, cells);
+        Ok(())
+    }
+}
+
+pub(crate) fn height(count: u64, p: Profile) -> usize {
+    let mut high = count.saturating_sub(1);
+    let mut h = 0;
+    while high >= p.slots() as u64 - 1 {
+        high >>= p.bits();
+        h += 1
+    }
+    h
+}
+/// Map consumes most-significant bits first. For List the root reserves slot zero.
+/// The last level of a Map is padded with low zero bits.
+pub(crate) fn slot(key: Coordinate, p: Profile, depth: usize, h: usize) -> Result<usize> {
+    let bits = p.bits();
+    match key {
+        Coordinate::Key(k) => {
+            require(depth < 256usize.div_ceil(bits), "Map depth exceeded")?;
+            let mut n = 0;
+            for bit in depth * bits..(depth + 1) * bits {
+                n <<= 1;
+                if bit < 256 {
+                    n |= usize::from((k[bit / 8] >> (7 - bit % 8)) & 1)
+                }
+            }
+            Ok(n)
+        }
+        Coordinate::Index(i) => {
+            require(depth <= h, "List depth exceeded")?;
+            let shift = (h - depth) * bits;
+            let digit = ((i as u128 >> shift) as usize) & (p.slots() - 1);
+            let s = digit + usize::from(depth == 0);
+            require(s < p.slots(), "invalid List slot")?;
+            Ok(s)
+        }
+    }
+}
+impl State {
+    pub fn new(descriptor: Descriptor) -> Self {
+        Self {
+            descriptor,
+            entries: vec![],
+            null_entries: false,
+            payload_cid: None,
+        }
+    }
+    pub fn insert(&mut self, label: impl Into<Vec<u8>>, target: Cid) {
+        self.entries.push(Entry {
+            label: label.into(),
+            target,
+        })
+    }
+    pub(crate) fn ordered(&self) -> Result<Vec<(Coordinate, &Entry)>> {
+        let d = self.descriptor;
+        d.check()?;
+        require(
+            d.layout == Layout::List || self.payload_cid.is_none(),
+            "Map payload",
+        )?;
+        require(self.entries.len() <= 1 << 20, "too many entries")?;
+        let mut items = self
+            .entries
+            .iter()
+            .map(|e| Ok((d.coordinate(&e.label)?, e)))
+            .collect::<Result<Vec<_>>>()?;
+        items.sort_unstable_by_key(|x| x.0);
+        require(
+            items.windows(2).all(|w| w[0].0 != w[1].0),
+            "duplicate or colliding coordinate",
+        )?;
+        Ok(items)
+    }
+    pub fn build(&self, out: &mut dyn Updater) -> Result<Cid> {
+        self.rebuild(out, None).map(|(root, _)| root)
+    }
+    pub(crate) fn rebuild(
+        &self,
+        out: &mut dyn Updater,
+        base: Option<&Nodes>,
+    ) -> Result<(Cid, u64)> {
+        let d = self.descriptor;
+        let items = self.ordered()?;
+        // Match complete vectors, never accept a cached commitment on a hash alone.
+        let reuse = base
+            .into_iter()
+            .flat_map(|n| n.0.iter())
+            .map(|(r, c)| (c.as_ref(), (r, c)))
+            .collect();
+        let count = match items.last() {
+            Some((Coordinate::Index(i), _)) => i.checked_add(1).ok_or("List overflow")?,
+            _ => 0,
+        };
+        let mut builder = Builder {
+            d,
+            reuse,
+            out,
+            meta: Metadata {
+                count,
+                payload_cid: self.payload_cid.clone(),
+            },
+            h: height(count, d.vc_profile),
+            budget: MAX_BYTES,
+            charge: 0,
+        };
+        let root = d.root(&builder.build(&items, 0)?)?;
+        Ok((root, builder.charge))
+    }
+}
+struct Builder<'a> {
+    charge: u64,
+    reuse: HashMap<&'a Cells, (&'a NodeRef, &'a Arc<Cells>)>,
+    d: Descriptor,
+    out: &'a mut dyn Updater,
+    meta: Metadata,
+    h: usize,
+    budget: usize,
+}
+impl Builder<'_> {
+    fn build(&mut self, mut items: &[(Coordinate, &Entry)], depth: usize) -> Result<Vec<u8>> {
+        let d = self.d;
+        let p = d.vc_profile;
+        let mut cells = vec![vec![]; p.slots()];
+        if depth == 0 && d.layout == Layout::List {
+            cells[0] = self.meta.cell()
+        }
+        while !items.is_empty() {
+            let i = slot(items[0].0, p, depth, self.h)?;
+            let n = items.partition_point(|x| slot(x.0, p, depth, self.h) == Ok(i));
+            let (group, rest) = items.split_at(n);
+            items = rest;
+            let terminal = match d.layout {
+                Layout::Map => n == 1,
+                Layout::List => depth == self.h,
+            };
+            cells[i] = if terminal {
+                let e = group[0].1;
+                leaf(d.layout, &e.label, &e.target)
+            } else {
+                let mut c = vec![2];
+                c.extend(self.build(group, depth + 1)?);
+                c
+            };
+        }
+        let mut r = NodeRef {
+            layout: d.layout,
+            profile: p,
+            commitment: vec![],
+        };
+        check_cells(&r, &cells, &mut self.budget)?;
+        // Count logical occurrences, even when equal subtrees share their allocation.
+        self.charge += 256
+            + 32 * cells.len() as u64
+            + 2 * (p.width() + cells.iter().map(Vec::len).sum::<usize>()) as u64;
+        if let Some((key, previous)) = self.reuse.get(&cells) {
+            self.out.put_node((*key).clone(), Arc::clone(previous))?;
+            return Ok(key.commitment.clone());
+        }
+        r.commitment = p.commit(&cells)?;
+        let commitment = r.commitment.clone();
+        self.out.put_node(r, Arc::new(cells))?;
+        Ok(commitment)
+    }
+}
+
+/// Recover labels and validate the complete canonical representation, including
+/// shared subtrees, prefix routing, sparse gaps, collapse and List padding.
+pub fn snapshot(root: &Cid, source: &dyn Lookup, max_bindings: usize) -> Result<State> {
+    let (d, r) = root.checked()?;
+    let mut walk = Snapshot {
+        state: State::new(d),
+        source,
+        max_bindings,
+        budget: MAX_BYTES,
+        h: 0,
+        seen: Nodes::default(),
+    };
+    walk.visit(r, 0, 0)?;
+    let mut rebuilt = Nodes::default();
+    require(
+        walk.state.build(&mut rebuilt)? == *root && walk.seen == rebuilt,
+        "noncanonical snapshot",
+    )?;
+    Ok(walk.state)
+}
+struct Snapshot<'a> {
+    state: State,
+    source: &'a dyn Lookup,
+    max_bindings: usize,
+    budget: usize,
+    h: usize,
+    seen: Nodes,
+}
+impl Snapshot<'_> {
+    fn visit(&mut self, r: NodeRef, depth: usize, offset: u128) -> Result<()> {
+        let p = r.profile;
+        let cells = self.source.get_node(&r)?;
+        check_cells(&r, &cells, &mut self.budget)?;
+        self.seen.put_node(r.clone(), cells.clone())?;
+        let list = r.layout == Layout::List;
+        if list && depth == 0 {
+            let meta = Metadata::parse(&cells[0])?;
+            self.h = height(meta.count, p);
+            self.state.payload_cid = meta.payload_cid;
+        }
+        require(
+            if list {
+                depth <= self.h
+            } else {
+                depth < 256usize.div_ceil(p.bits())
+            },
+            "invalid node depth",
+        )?;
+        let base = usize::from(list && depth == 0);
+        for (i, c) in cells
+            .iter()
+            .enumerate()
+            .skip(base)
+            .filter(|(_, c)| !c.is_empty())
+        {
+            let pos = if list {
+                offset + (((i - base) as u128) << ((self.h - depth) * p.bits()))
+            } else {
+                0
+            };
+            require(pos < u64::MAX as u128, "invalid List offset")?;
+            if c[0] == 2 {
+                self.visit(r.child(c)?, depth + 1, pos)?;
+                continue;
+            }
+            require(
+                self.state.entries.len() < self.max_bindings,
+                "snapshot expansion",
+            )?;
+            if list {
+                require(depth == self.h && c[0] == 3, "invalid List leaf")?;
+                self.state
+                    .insert((pos as u64).to_be_bytes(), Cid::from_bytes(&c[1..])?);
+            } else {
+                let (label, cid) = parse_map(c)?;
+                self.state.insert(label, cid)
+            }
+        }
+        Ok(())
+    }
+}

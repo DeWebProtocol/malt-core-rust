@@ -1,0 +1,27 @@
+//! Portable MALT authentication. Roots and queries are supplied independently by the verifier.
+#![forbid(unsafe_code)]
+pub type Result<T> = std::result::Result<T, &'static str>;
+pub const MAX_BYTES: usize = 96 << 20;
+
+fn require(ok: bool, why: &'static str) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(why)
+    }
+}
+
+mod identity;
+pub use identity::*;
+pub mod commitment;
+pub mod encoded;
+pub mod host;
+pub mod hybrid;
+mod ipa;
+pub mod json;
+mod kzg;
+pub mod object;
+pub mod query;
+pub mod tree;
+pub mod wire;
+pub mod writer;

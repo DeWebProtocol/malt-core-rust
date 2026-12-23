@@ -1,5 +1,63 @@
 # Migration notes
 
+## Rust SDK interoperability target
+
+The library targets Go Core commit
+`58e537695e8c009793f77a2d66f6c15156f6b7d6`. The Go checkout owns the
+protocol. The ten files in `core/schemas`, the authentication corpus in
+`tests/vectors` and the KZG writer key in `core/parameters` come from
+that exact revision. The SHA-256 checks for all three KZG tables are in
+`core/src/kzg.rs`. The IPA implementation reproduces the fixed Banderwagon
+parameter generation, encoding, transcript and ordered multiproof of the
+Go Core go-ipa fork using arkworks. Its generated SRS and Q are checked
+against the profile fingerprint. See `core/LICENSE` and `core/LICENSE-goipa`.
+
+The conformance tests reconstruct the original states for both profiles,
+compare complete typed responses for every positive case and reject the
+negative cases. They compare compact ProofList bytes against Go, exercise
+stream verification and check the 48 original browser paths. Additional Go
+fixtures cover repeated batch indices, normalized candidate batch digests,
+paged openings, whole pages, whole Lists and anchored pages. Native tests
+also cover sparse 64-bit geometry, object history, immutable edits, exact
+candidate import, receipt validation and scoped ArcSet carriers.
+
+To regenerate the extra interop file from sibling checkouts, run these
+commands in Go Core at the pinned revision with its declared dependencies.
+The generator is test tooling only.
+
+```sh
+test "$(git rev-parse HEAD)" = 58e537695e8c009793f77a2d66f6c15156f6b7d6
+GOWORK=off go run ../malt-core-rust/tests/generate.go > /tmp/malt-interop.json
+cmp /tmp/malt-interop.json ../malt-core-rust/tests/vectors/interop.json
+cmp conformance/authentication-v1.json ../malt-core-rust/tests/vectors/authentication-v1.json
+diff -r protocol/schemas ../malt-core-rust/core/schemas
+```
+
+## Consumer boundaries
+
+* Use the Rust library directly or through its byte host. The profile IDs
+  are fixed. Prepared openings support a caller-supplied KZG opening
+  computer. The default implementation is portable CPU code. Go-specific
+  scheduler, CUDA module and IPA precomputation profiles stay outside this
+  crate.
+* Writers rebuild the ordered view and reuse equal immutable vectors.
+  Updates still scan the retained state. This differs in cost from Go's
+  path-copying update algorithm. The session serializes mutations through
+  exclusive access and charges each retained branch for its logical nodes.
+  Candidate import recomputes the canonical layout and compares the full
+  closed materialization. Capacity accounting does not bound process RSS.
+* Object references use graph-local IDs and explicit tagged fields. Use one
+  graph per snapshot history. The object layer reserves the payload label.
+  Primitive Map labels remain opaque. Storage implementations should use
+  separate execution scopes and keep untrusted data behind Lookup.
+* Use `json::decode` or the host methods at untrusted JSON boundaries. The
+  preflight pass limits arrays before typed allocation. ProofList and
+  hybrid readers require exact EOF and enforce both wire and expanded limits.
+* The conformance module is a test fixture. A stable consumer ABI, package
+  release, independent cryptographic review, performance qualification,
+  browser Worker testing and Gateway/runtime cutovers are separate work.
+  Passing this corpus establishes compatibility for the tested inputs.
+
 ## Native reference
 
 [Sparse::open](../reference/kzg-native/src/lib.rs) uses the KZG4096
@@ -56,13 +114,3 @@ The browser Worker pool and release assets live in malt-ts.
   opening in the second layer. Each Map has 1024 occupied root slots.
   The driver checks returned CIDs, changed labels and proofs, truncation,
   trailing bytes, spliced paths and stale pending requests.
-
-## Before production use
-
-Keep Go Core as the source of protocol semantics. Pin a common target
-revision before claiming compatibility across backends. Extend the corpus
-to general CID and label forms, absence, List and range proofs, malformed
-input, streaming and writer operations. Retain an explicit batch proving
-API when porting the native prover. Verify bounded decoding and error
-handling before accepting untrusted inputs. Keep Gateway hosting, policy
-and storage separate from the reusable Rust implementation.
