@@ -1,0 +1,23 @@
+[workspace]
+members = ["reference/kzg-native", "reference/kzg-wasm", "reference/prooflist-wasm"]
+default-members = ["reference/kzg-native"]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+kzg = { git = "https://github.com/grandinetech/rust-kzg", rev = "e0260b236eb451311adc4fb55b4b3c9779900cf3", default-features = false, features = ["std", "parallel"] }
+rust-kzg-blst = { git = "https://github.com/grandinetech/rust-kzg", rev = "e0260b236eb451311adc4fb55b4b3c9779900cf3", default-features = false, features = ["std", "parallel"] }
+ark-bls12-381 = "=0.5.0"
+ark-ec = "=0.5.0"
+ark-ff = "=0.5.0"
+ark-serialize = "=0.5.0"
+sha2 = "0.10"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
