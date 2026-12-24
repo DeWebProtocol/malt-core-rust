@@ -39,6 +39,14 @@ Use `Candidate::encode` to enforce both decoded and wire size limits.
 Call `Batch::validate` separately to check every materialization. Authorization, durable
 transactions, publication and acceptance of a new Root stay with the host.
 
+## Integration
+
+The [native and WASM bindings](bindings/README.md) expose the same byte
+operations to C, Go and JavaScript callers. Use an isolated context per
+session. The [optional CUDA crate](accelerators/cuda/README.md) requires
+separate hardware qualification. Enable `ipa-precompute` on `malt-core`
+or `malt-host` to try lazy fixed-base tables for sparse IPA commitments.
+
 ## Checks
 
 Use Rust 1.92.0, Git, a native C toolchain and Node.js 24. The initial fetch
@@ -48,14 +56,15 @@ Cargo output directory. The frozen checks require no Go checkout or npm install.
 ```sh
 rustup target add wasm32-unknown-unknown
 export CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4 RUST_TEST_THREADS=4
-cargo fmt -p malt-core --check
-cargo clippy --locked -p malt-core --all-targets -- -D warnings
+cargo fmt -p malt-core -p malt-host -p malt-cuda --check
+cargo clippy --locked -p malt-core -p malt-host -p malt-cuda --all-targets --all-features -- -D warnings
 cargo test --locked --release
 cargo build --locked --release --target wasm32-unknown-unknown -p malt-core --example conformance
 node --test tests/core-wasm.mjs
+bindings/tests/run.sh
 ```
 
-The default workspace members are the crate and the original native reference.
+The default members are the SDK, the byte host and the original native reference.
 The WASM example runs the Go authentication corpus and a writer round trip
 inside Node. It exports only test functions. Browser Workers and release
 artifacts belong in malt-ts.

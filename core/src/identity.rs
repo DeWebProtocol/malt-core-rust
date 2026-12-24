@@ -221,7 +221,7 @@ impl Descriptor {
     }
     pub fn coordinate(self, label: &[u8]) -> Result<Coordinate> {
         self.check()?;
-        require(!label.is_empty(), "empty label")?;
+        require(!label.is_empty(), "label must be nonempty")?;
         match (self.layout, self.derivation_profile) {
             (Layout::Map, 2) => {
                 let mut prefix = b"malt:coordinate:sha256:0\0".to_vec();

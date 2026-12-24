@@ -35,17 +35,22 @@ diff -r protocol/schemas ../malt-core-rust/core/schemas
 
 ## Consumer boundaries
 
-* Use the Rust library directly or through its byte host. The profile IDs
-  are fixed. Prepared openings support a caller-supplied KZG opening
-  computer. The default implementation is portable CPU code. Go-specific
-  scheduler, CUDA module and IPA precomputation profiles stay outside this
-  crate.
-* Writers rebuild the ordered view and reuse equal immutable vectors.
-  Updates still scan the retained state. This differs in cost from Go's
-  path-copying update algorithm. The session serializes mutations through
-  exclusive access and charges each retained branch for its logical nodes.
-  Candidate import recomputes the canonical layout and compares the full
-  closed materialization. Capacity accounting does not bound process RSS.
+* The [native and WebAssembly host](../bindings/README.md) has one byte
+  interface. The default implementation runs on CPU. For sparse IPA
+  commitments, the optional `ipa-precompute` feature builds a fixed-base
+  table lazily for each occupied slot when a vector has up to eight
+  populated cells. Dense commitments retain variable-base MSM. These
+  implementation choices do not change profile identifiers.
+* The [CUDA crate](../accelerators/cuda/README.md) implements the optional
+  KZG opening interface. Its single stream does not replicate the Go
+  microbatch scheduler. Device correctness and throughput need hardware tests.
+* Writers retain persistent ordered bindings and a reference-counted index
+  of immutable vectors. Delta application and append copy changed paths.
+  Truncation visits removed bindings. Height changes move List metadata
+  between root levels. Complete state replacement still compares all
+  bindings. Export and the first state projection materialize a full view.
+  Session limits charge shared subtrees by logical occurrence and do not
+  bound process RSS. Import checks the entire canonical materialization.
 * Object references use graph-local IDs and explicit tagged fields. Use one
   graph per snapshot history. The object layer reserves the payload label.
   Primitive Map labels remain opaque. Storage implementations should use
@@ -53,10 +58,11 @@ diff -r protocol/schemas ../malt-core-rust/core/schemas
 * Use `json::decode` or the host methods at untrusted JSON boundaries. The
   preflight pass limits arrays before typed allocation. ProofList and
   hybrid readers require exact EOF and enforce both wire and expanded limits.
-* The conformance module is a test fixture. A stable consumer ABI, package
-  release, independent cryptographic review, performance qualification,
-  browser Worker testing and Gateway/runtime cutovers are separate work.
-  Passing this corpus establishes compatibility for the tested inputs.
+* The conformance example and the Node Worker adapter are test fixtures.
+  Package releases, independent cryptographic review, performance
+  qualification, production Worker integration and Gateway/runtime
+  cutovers remain separate. Passing this corpus establishes compatibility
+  for the tested inputs.
 
 ## Native reference
 

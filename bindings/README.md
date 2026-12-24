@@ -1,0 +1,54 @@
+# Native and WebAssembly host
+
+Build `malt-host` with the locked workspace dependencies. The same byte
+interface runs in a Linux shared library and on wasm32. All operation
+numbers, argument types and ownership rules are in [malt.h](include/malt.h).
+This is the first ABI revision. Check `malt_abi() == 1` at startup and pin
+the exact library build while the interface is under review.
+
+```sh
+cargo build --release --locked -p malt-host
+cargo build --release --locked -p malt-host --target wasm32-unknown-unknown
+bindings/tests/run.sh
+```
+
+The test script runs [a C caller](tests/native.c) and [a Node caller](tests/abi.mjs).
+Load `target/release/libmalt_host.so` in a trusted native process. Instantiate
+`target/wasm32-unknown-unknown/release/malt_host.wasm` with an empty import
+object in a Worker. The module owns and exports its linear memory.
+
+1. Allocate one context with `malt_new` per independent session. Serialize
+   calls on a context. Keep the pointer private to the host.
+2. For each argument, call `malt_input(ctx, slot, length)` and fill exactly
+   that many bytes. Each argument is bounded to 96 MiB. A failed allocation
+   cancels both inputs. In JavaScript, acquire a new view of `memory.buffer`
+   after each allocation. In Go, copy into the returned native allocation.
+3. Call `malt_call(ctx, operation)`. Read `malt_size(ctx)` bytes starting at
+   `malt_output(ctx)` before mutating the context again. Treat a nonzero
+   status as a failure. On a successful MALT_VERIFY call, also require
+   the verdict's `valid` field to be true.
+4. Release the context exactly once with `malt_free`. Never free an input
+   or output independently. Never reuse a handle across contexts.
+
+MALT_QUERY and MALT_PROVE bind the supplied request to the retained
+writer's Root and use only its local vector set. For traversal across
+independent materializations, use Rust's `query::execute_with_roots`.
+MALT_VERIFY_PROOF checks the exact binary evidence against a caller-selected
+request. Batch validation checks all candidate materializations. Receipt
+validation acknowledges the structurally valid batch digest.
+
+## Consumer checks
+
+Run these optional checks from the workspace after the build. Use a
+trusted source checkout for the JavaScript check.
+
+```sh
+GOWORK=off go run -p=6 ./bindings/tests/consumer.go
+node bindings/tests/consumer.mjs /absolute/path/to/malt-ts
+```
+
+The Go example uses cgo and the local shared library. The JavaScript check
+loads the checkout's verifier, coordinate client, writer router and Worker
+controller. A test adapter in Node worker threads maps the RPC to the Rust
+module. The release Worker, package assets, dependency locks and distribution
+remain with malt-ts.

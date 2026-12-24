@@ -1,0 +1,15 @@
+[package]
+name = "malt-host"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+ipa-precompute = ["malt-core/ipa-precompute"]
+
+[dependencies]
+malt-core = { path = "../core" }
+serde_json = "1"

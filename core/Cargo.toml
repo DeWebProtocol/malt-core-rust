@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+ipa-precompute = []
+
 [dependencies]
 ark-bls12-381.workspace = true
 ark-ec.workspace = true
@@ -17,6 +20,7 @@ serde_repr = "0.1"
 base64 = "0.22"
 multibase = "0.9"
 hex = "0.4"
+rpds = "=1.2.0"
 
 [[example]]
 name = "conformance"

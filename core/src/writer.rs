@@ -8,9 +8,12 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    collections::{HashMap, HashSet},
+    sync::{Arc, OnceLock},
 };
+
+mod index;
+use index::Index;
 
 pub const CANDIDATE: &str = "malt.authentication/6";
 pub const DELTA: &str = "malt.authentication-delta/2";
@@ -133,13 +136,13 @@ impl Candidate {
         let root = self.validate_structure()?;
         let mut w = Writer::build(self.state.clone())?;
         require(
-            root == w.root && self.nodes.len() == w.nodes.0.len(),
+            root == w.root && self.nodes.len() == w.index.node_count(),
             "candidate root or node count mismatch",
         )?;
         let mut seen = HashSet::new();
         for n in &self.nodes {
             let r = NodeRef::from_bytes(&n.reference)?;
-            let cells = w.nodes.get_node(&r)?;
+            let cells = w.index.get_node(&r)?;
             require(
                 seen.insert(r) && n.cells.len() == cells.len(),
                 "duplicate or mis-sized vector",
@@ -160,74 +163,59 @@ impl Candidate {
 }
 #[derive(Clone, Debug)]
 pub struct Writer {
-    vector_charge: u64,
+    index: Index,
     root: Cid,
     previous: String,
-    state: State,
-    nodes: Nodes,
+    state: Arc<OnceLock<State>>,
 }
 impl Writer {
     pub fn root(&self) -> &Cid {
         &self.root
     }
     pub fn state(&self) -> &State {
-        &self.state
+        self.state.get_or_init(|| self.index.state())
     }
     pub fn nodes(&self) -> &dyn Lookup {
-        &self.nodes
+        &self.index
     }
     pub fn copy_to(&self, out: &mut dyn Updater) -> Result<()> {
-        for (r, c) in &self.nodes.0 {
-            out.put_node(r.clone(), Arc::clone(c))?
+        for (r, c) in self.index.nodes() {
+            out.put_node(r.clone(), c.clone())?
         }
         Ok(())
     }
     pub fn lookup(&self, label: &[u8]) -> Result<Option<&Cid>> {
-        let d = self.state.descriptor;
-        let key = d.coordinate(label)?;
-        let pos = self
-            .state
-            .entries
-            .binary_search_by_key(&key, |e| d.coordinate(&e.label).expect("validated entry"));
-        if let Ok(i) = pos {
-            let e = &self.state.entries[i];
+        let key = self.index.descriptor.coordinate(label)?;
+        if let Some(e) = self.index.entries.get(&key) {
             require(e.label == label, "coordinate collision")?;
             return Ok(Some(&e.target));
         }
         Ok(None)
     }
     pub fn build(state: State) -> Result<Self> {
-        Self::create(state, None)
+        let (index, root) = Index::build(state)?;
+        Ok(Self::from_index(index, root, None))
     }
     pub fn recover(root: &Cid, src: &dyn Lookup, max: usize) -> Result<Self> {
         Self::build(snapshot(root, src, max)?)
     }
-    fn create(mut state: State, base: Option<&Writer>) -> Result<Self> {
-        let mut nodes = Nodes::default();
-        state.null_entries = false;
-        let (root, vector_charge) = state.rebuild(&mut nodes, base.map(|w| &w.nodes))?;
-        let d = state.descriptor;
-        state
-            .entries
-            .sort_by_cached_key(|e| d.coordinate(&e.label).expect("validated entry"));
-        let previous = match base {
-            None => String::new(),
-            Some(w) if w.root == root => w.previous.clone(),
-            Some(w) => w.root.to_string(),
-        };
-        Ok(Self {
+    fn from_index(index: Index, root: Cid, base: Option<&Writer>) -> Self {
+        if let Some(old) = base {
+            if old.root == root {
+                return old.clone();
+            }
+        }
+        Self {
+            index,
             root,
-            previous,
-            vector_charge,
-            state,
-            nodes,
-        })
+            previous: base.map_or_else(String::new, |w| w.root.to_string()),
+            state: Arc::default(),
+        }
     }
     pub fn export(&self) -> Candidate {
         let mut nodes: Vec<_> = self
-            .nodes
-            .0
-            .iter()
+            .index
+            .nodes()
             .map(|(r, cells)| Vector {
                 reference: r.bytes().expect("validated reference"),
                 cells: cells
@@ -241,40 +229,72 @@ impl Writer {
             profile: CANDIDATE.into(),
             root: self.root.to_string(),
             previous: self.previous.clone(),
-            state: self.state.clone(),
+            state: self.state().clone(),
             nodes,
         }
     }
     pub fn update(&self, state: State) -> Result<Self> {
         require(
-            state.descriptor == self.state.descriptor,
+            state.descriptor == self.index.descriptor,
             "cannot change descriptor",
         )?;
-        Self::create(state, Some(self))
+        let ordered = state.ordered()?;
+        let mut index = self.index.clone();
+        let mut changed = vec![];
+        let mut old = self.index.entries.iter().peekable();
+        for (k, e) in ordered {
+            while old.peek().is_some_and(|(key, _)| **key < k) {
+                let key = *old.next().unwrap().0;
+                index.set(key, None);
+                changed.push(key);
+            }
+            if old.peek().is_some_and(|(key, _)| **key == k) && old.next().unwrap().1 == e {
+                continue;
+            }
+            if matches!(k, Coordinate::Index(u64::MAX)) {
+                return Err("List overflow");
+            }
+            index.set(k, Some(e.clone()));
+            changed.push(k);
+        }
+        for (&key, _) in old {
+            index.set(key, None);
+            changed.push(key);
+        }
+        index.payload = state.payload_cid;
+        index.finish(self, changed)
     }
     pub fn count(&self) -> Result<u64> {
         require(
-            self.state.descriptor.layout == Layout::List,
+            self.index.descriptor.layout == Layout::List,
             "expected List",
         )?;
-        Ok(self.state.entries.last().map_or(0, |e| {
-            u64::from_be_bytes(e.label.as_slice().try_into().unwrap()) + 1
-        }))
+        Ok(self.index.count())
     }
     pub fn append(&self, targets: &[Cid]) -> Result<(Self, u64)> {
         require(!targets.is_empty(), "empty append batch")?;
         let start = self.count()?;
-        let mut state = self.state.clone();
-        for (i, t) in targets.iter().enumerate() {
-            state.insert(
-                start
-                    .checked_add(i as u64)
-                    .ok_or("List overflow")?
-                    .to_be_bytes(),
-                t.clone(),
-            )
+        let end = start
+            .checked_add(targets.len() as u64)
+            .ok_or("List overflow")?;
+        require(
+            targets.len() <= (1 << 20) - self.index.entries.size(),
+            "too many entries",
+        )?;
+        let mut index = self.index.clone();
+        let mut changed = Vec::with_capacity(targets.len());
+        for (i, target) in (start..end).zip(targets) {
+            let k = Coordinate::Index(i);
+            index.set(
+                k,
+                Some(Entry {
+                    label: i.to_be_bytes().to_vec(),
+                    target: target.clone(),
+                }),
+            );
+            changed.push(k)
         }
-        Ok((self.update(state)?, start))
+        Ok((index.finish(self, changed)?, start))
     }
     pub fn truncate(&self, n: u64) -> Result<Self> {
         require(n <= self.count()?, "cannot truncate beyond end")?;
@@ -284,7 +304,7 @@ impl Writer {
         })
     }
     pub fn apply(&self, delta: &Delta) -> Result<Self> {
-        let d = self.state.descriptor;
+        let d = self.index.descriptor;
         require(
             delta.profile == DELTA && delta.changes.len() <= 1 << 20,
             "invalid delta",
@@ -293,14 +313,13 @@ impl Writer {
             d.layout == Layout::List || delta.count.is_none() && delta.payload_cid.is_none(),
             "Map cannot have List metadata",
         )?;
-        let mut entries: BTreeMap<_, _> = self
-            .state
-            .ordered()?
-            .into_iter()
-            .map(|(k, e)| (k, e.clone()))
-            .collect();
+        let mut index = self.index.clone();
+        let mut changed = Vec::new();
         if let Some(n) = delta.count {
-            entries.split_off(&Coordinate::Index(n));
+            for (&key, _) in self.index.entries.range(Coordinate::Index(n)..) {
+                index.set(key, None);
+                changed.push(key);
+            }
         }
         let mut seen = HashSet::new();
         for c in &delta.changes {
@@ -315,7 +334,7 @@ impl Writer {
                     "change outside List extent",
                 )?
             }
-            let old = entries.get(&k);
+            let old = self.index.entries.get(&k);
             require(
                 old.is_none_or(|e| e.label == c.label),
                 "coordinate collision",
@@ -326,48 +345,35 @@ impl Writer {
                 "unexpected old target",
             )?;
             if let Some(new) = &c.after {
-                entries.insert(
+                index.set(
                     k,
-                    Entry {
+                    Some(Entry {
                         label: c.label.clone(),
                         target: new.parse()?,
-                    },
+                    }),
                 );
             } else {
-                entries.remove(&k);
+                index.set(k, None);
             }
+            changed.push(k);
         }
         if let Some(n) = delta.count {
             if n > self.count()? {
                 require(
-                    entries.contains_key(&Coordinate::Index(n - 1)),
+                    index.entries.contains_key(&Coordinate::Index(n - 1)),
                     "missing extended List tail",
                 )?
             }
         }
-        let payload_cid = match delta.payload_cid.as_deref() {
-            None => self.state.payload_cid.clone(),
+        index.payload = match delta.payload_cid.as_deref() {
+            None => self.index.payload.clone(),
             Some("") => None,
             Some(s) => Some(s.parse()?),
         };
-        self.update(State {
-            null_entries: false,
-            descriptor: d,
-            entries: entries.into_values().collect(),
-            payload_cid,
-        })
+        index.finish(self, changed)
     }
     pub fn charge(&self) -> u64 {
-        let mut sum = self
-            .state
-            .payload_cid
-            .as_ref()
-            .map_or(0, |c| c.bytes().len() as u64);
-        sum += 256 * self.state.entries.len().saturating_sub(1) as u64;
-        for e in &self.state.entries {
-            sum += 256 + 2 * (e.label.len() + e.target.bytes().len()) as u64
-        }
-        sum + self.vector_charge
+        self.index.charge()
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

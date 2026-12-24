@@ -82,7 +82,28 @@ fn dot(a: &[Fr], b: &[Fr]) -> Fr {
     a.iter().zip(b).map(|(x, y)| *x * y).sum()
 }
 pub(crate) fn commit(cells: &[Vec<u8>]) -> Result<Vec<u8>> {
-    Ok(encode(msm(bases()?, &vector(cells)).into_affine()))
+    let bases = bases()?;
+    // Lazy fixed-base tables are opt-in for repeated sparse writer workloads.
+    // Keep the dense variable-base MSM and all verifier paths independent.
+    #[cfg(feature = "ipa-precompute")]
+    if cells.iter().filter(|c| !c.is_empty()).take(9).count() <= 8 {
+        use ark_ec::scalar_mul::BatchMulPreprocessing;
+        static TABLES: [OnceLock<BatchMulPreprocessing<Group>>; 256] =
+            [const { OnceLock::new() }; 256];
+        let mut sum = Group::zero();
+        for (i, c) in cells.iter().enumerate().filter(|(_, c)| !c.is_empty()) {
+            let table = TABLES[i].get_or_init(|| BatchMulPreprocessing::new(bases[i].into(), 1));
+            sum += table.batch_mul(&[scalar(c)])[0];
+        }
+        return Ok(encode(sum.into_affine()));
+    }
+    let (points, scalars): (Vec<_>, Vec<_>) = cells
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.is_empty())
+        .map(|(i, c)| (bases[i], scalar(c)))
+        .unzip();
+    Ok(encode(msm(&points, &scalars).into_affine()))
 }
 
 struct Transcript(Sha256);

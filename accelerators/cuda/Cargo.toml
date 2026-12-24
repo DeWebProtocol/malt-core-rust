@@ -1,0 +1,15 @@
+[package]
+name = "malt-cuda"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+malt-core = { path = "../../core" }
+cudarc = { version = "=0.19.0", default-features = false, features = ["std","driver","nvrtc","dynamic-loading","cuda-12080"] }
+ark-bls12-381.workspace = true
+ark-ff.workspace = true
+ark-serialize.workspace = true
+sha2.workspace = true
+hex = "0.4"
+serde_json = "1"

@@ -1,6 +1,6 @@
 [workspace]
-members = ["core", "reference/kzg-native", "reference/kzg-wasm", "reference/prooflist-wasm"]
-default-members = ["core", "reference/kzg-native"]
+members = ["accelerators/cuda", "core", "bindings", "reference/kzg-native", "reference/kzg-wasm", "reference/prooflist-wasm"]
+default-members = ["core", "bindings", "reference/kzg-native"]
 resolver = "2"
 
 [workspace.package]

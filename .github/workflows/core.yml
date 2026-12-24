@@ -16,19 +16,29 @@ jobs:
       RAYON_NUM_THREADS: 4
       RUST_TEST_THREADS: 4
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
+      - name: Check out the exact SHA-256 event revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags --depth=1 origin "$GITHUB_REF"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
       - run: |
           rustup toolchain install 1.92.0 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
           rustup override set 1.92.0
-      - run: cargo fmt -p malt-core --check
-      - run: cargo clippy --locked -p malt-core --all-targets -- -D warnings
+      - run: cargo fmt -p malt-core -p malt-host -p malt-cuda --check
+      - run: cargo clippy --locked -p malt-core -p malt-host -p malt-cuda --all-targets --all-features -- -D warnings
       - run: cargo test --locked --release
+      - run: cargo test --locked --release -p malt-cuda
+      - run: cargo test --locked --release -p malt-core --features ipa-precompute --test incremental --test conformance
       - run: cargo build --locked --release --target wasm32-unknown-unknown -p malt-core --example conformance
       - run: node --test tests/core-wasm.mjs
+      - run: bindings/tests/run.sh
+      - run: GOWORK=off go run -p=6 ./bindings/tests/consumer.go
       - run: cargo build --locked --release --target wasm32-unknown-unknown -p malt-reference-kzg-wasm -p malt-reference-prooflist-wasm
       - run: node --test tests/wasm.mjs

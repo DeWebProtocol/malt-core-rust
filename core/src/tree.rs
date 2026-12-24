@@ -240,28 +240,14 @@ impl State {
         Ok(items)
     }
     pub fn build(&self, out: &mut dyn Updater) -> Result<Cid> {
-        self.rebuild(out, None).map(|(root, _)| root)
-    }
-    pub(crate) fn rebuild(
-        &self,
-        out: &mut dyn Updater,
-        base: Option<&Nodes>,
-    ) -> Result<(Cid, u64)> {
         let d = self.descriptor;
         let items = self.ordered()?;
-        // Match complete vectors, never accept a cached commitment on a hash alone.
-        let reuse = base
-            .into_iter()
-            .flat_map(|n| n.0.iter())
-            .map(|(r, c)| (c.as_ref(), (r, c)))
-            .collect();
         let count = match items.last() {
             Some((Coordinate::Index(i), _)) => i.checked_add(1).ok_or("List overflow")?,
             _ => 0,
         };
         let mut builder = Builder {
             d,
-            reuse,
             out,
             meta: Metadata {
                 count,
@@ -269,15 +255,11 @@ impl State {
             },
             h: height(count, d.vc_profile),
             budget: MAX_BYTES,
-            charge: 0,
         };
-        let root = d.root(&builder.build(&items, 0)?)?;
-        Ok((root, builder.charge))
+        d.root(&builder.build(&items, 0)?)
     }
 }
 struct Builder<'a> {
-    charge: u64,
-    reuse: HashMap<&'a Cells, (&'a NodeRef, &'a Arc<Cells>)>,
     d: Descriptor,
     out: &'a mut dyn Updater,
     meta: Metadata,
@@ -316,14 +298,6 @@ impl Builder<'_> {
             commitment: vec![],
         };
         check_cells(&r, &cells, &mut self.budget)?;
-        // Count logical occurrences, even when equal subtrees share their allocation.
-        self.charge += 256
-            + 32 * cells.len() as u64
-            + 2 * (p.width() + cells.iter().map(Vec::len).sum::<usize>()) as u64;
-        if let Some((key, previous)) = self.reuse.get(&cells) {
-            self.out.put_node((*key).clone(), Arc::clone(previous))?;
-            return Ok(key.commitment.clone());
-        }
         r.commitment = p.commit(&cells)?;
         let commitment = r.commitment.clone();
         self.out.put_node(r, Arc::new(cells))?;
