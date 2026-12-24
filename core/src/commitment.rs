@@ -1,55 +1,11 @@
 //! Primitive commitments and ordered openings over opaque cell bytes.
-use crate::{ipa, kzg, require, Profile, Result};
+use crate::{ipa, kzg, require, Execution, Profile, Result};
 use Profile::*;
 pub type Cells = Vec<Vec<u8>>;
 
 impl Profile {
     pub fn commit(self, cells: &[Vec<u8>]) -> Result<Vec<u8>> {
-        require(cells.len() <= self.slots(), "too many cells")?;
-        self.commit_iter(cells.iter())
-    }
-    pub(crate) fn commit_iter<'a>(
-        self,
-        cells: impl Iterator<Item = &'a Vec<u8>> + Clone,
-    ) -> Result<Vec<u8>> {
-        match self {
-            Kzg4096 => kzg::commit(cells),
-            Ipa256 => ipa::commit(cells),
-        }
-    }
-    /// Both vectors come from the same validated node. Never accept an
-    /// unchecked caller-supplied base commitment on this path.
-    pub(crate) fn recommit<'a>(
-        self,
-        root: &[u8],
-        previous: impl Iterator<Item = &'a Vec<u8>>,
-        next: impl Iterator<Item = &'a Vec<u8>> + Clone,
-    ) -> Result<Vec<u8>> {
-        // Appending eight values can also change the List length. Allow
-        // larger edits on populated nodes, but bound temporary storage
-        // and avoid processing many differences for a nearly empty node.
-        const MAX_CHANGES: usize = 32;
-        let mut changes = Vec::new();
-        let mut populated = 0;
-        for (i, (before, after)) in previous.zip(next.clone()).enumerate() {
-            populated += usize::from(!after.is_empty());
-            if before != after {
-                if changes.len() == MAX_CHANGES {
-                    return self.commit_iter(next);
-                }
-                changes.push((i, before.as_slice(), after.as_slice()));
-            }
-        }
-        if changes.is_empty() {
-            return Ok(root.to_vec());
-        }
-        if changes.len() > 8 && 4 * changes.len() > populated {
-            return self.commit_iter(next);
-        }
-        match self {
-            Ipa256 => ipa::update(root, &changes),
-            Kzg4096 => kzg::update(root, &changes),
-        }
+        Execution::default().commit(self, cells)
     }
     pub fn replace(
         self,
@@ -58,17 +14,7 @@ impl Profile {
         old: &[u8],
         new: Vec<u8>,
     ) -> Result<Vec<u8>> {
-        require(
-            cells.get(slot).map(Vec::as_slice) == Some(old),
-            "unexpected old cell",
-        )?;
-        require(cells.len() <= self.slots(), "too many cells")?;
-        self.commit_iter(
-            cells
-                .iter()
-                .enumerate()
-                .map(|(i, c)| if i == slot { &new } else { c }),
-        )
+        Execution::default().replace(self, cells, slot, old, new)
     }
     pub fn expand(self, i: usize, cell: &[u8], witness: &[u8]) -> Result<Vec<u8>> {
         require(
@@ -121,32 +67,15 @@ impl Profile {
         }
     }
     pub fn prepare(self, root: &[u8], cells: std::sync::Arc<Cells>) -> Result<Prepared> {
-        require(
-            root.len() == self.width() && cells.len() <= self.slots(),
-            "invalid opening",
-        )?;
-        Ok(Prepared {
-            root: root.to_vec(),
-            evaluations: Evaluations::new(self, &cells),
-            cells,
-        })
+        Execution::default().prepare(self, root, cells)
     }
     pub fn verify_proof(self, root: &[u8], cell: &[u8], proof: &[u8]) -> Result<()> {
         require(proof.len() == self.proof_size(), "invalid proof size")?;
         let i = u32::from_be_bytes(proof[proof.len() - 4..].try_into().unwrap());
         self.verify(root, i as usize, cell, proof)
     }
-    pub(crate) fn open(self, root: &[u8], cells: &[Vec<u8>], i: usize) -> Result<Vec<u8>> {
-        require(
-            root.len() == self.width() && cells.len() <= self.slots() && i < cells.len(),
-            "invalid opening",
-        )?;
-        Evaluations::new(self, cells).open(root, &cells[i], i, 1)
-    }
     pub fn prove(self, root: &[u8], cells: &[Vec<u8>], i: usize) -> Result<Vec<u8>> {
-        let proof = self.open(root, cells, i)?;
-        self.verify(root, i, &cells[i], &proof)?;
-        Ok(proof)
+        Execution::default().prove_cell(self, root, cells, i)
     }
     pub fn batch_prove(
         self,
@@ -154,27 +83,7 @@ impl Profile {
         cells: &[Vec<u8>],
         indices: &[usize],
     ) -> Result<(Cells, Vec<u8>)> {
-        require(
-            !indices.is_empty()
-                && indices.len() <= self.slots()
-                && cells.len() <= self.slots()
-                && indices.iter().all(|&i| i < cells.len()),
-            "invalid batch",
-        )?;
-        let values: Cells = indices.iter().map(|&i| cells[i].clone()).collect();
-        let proof = match self {
-            Kzg4096 => {
-                let mut data = (indices.len() as u32).to_be_bytes().to_vec();
-                let prepared = Evaluations::new(self, cells);
-                for &i in indices {
-                    data.extend(prepared.open(root, &cells[i], i, 1)?)
-                }
-                data
-            }
-            Ipa256 => ipa::batch_open(root, cells, indices)?,
-        };
-        self.batch_verify(root, indices, &values, &proof)?;
-        Ok((values, proof))
+        Execution::default().batch_prove(self, root, cells, indices)
     }
     pub fn batch_verify(
         self,
@@ -207,6 +116,148 @@ impl Profile {
     }
 }
 
+impl Execution {
+    pub fn commit(&self, profile: Profile, cells: &[Vec<u8>]) -> Result<Vec<u8>> {
+        require(cells.len() <= profile.slots(), "too many cells")?;
+        self.commit_iter(profile, cells.iter())
+    }
+    pub(crate) fn commit_iter<'a>(
+        &self,
+        profile: Profile,
+        cells: impl Iterator<Item = &'a Vec<u8>> + Clone,
+    ) -> Result<Vec<u8>> {
+        match profile {
+            Kzg4096 => kzg::commit(self.kzg_profile(), cells),
+            Ipa256 => ipa::commit(self, cells),
+        }
+    }
+    /// Both vectors come from the same validated node. Never accept an
+    /// unchecked caller-supplied base commitment on this path.
+    pub(crate) fn recommit<'a>(
+        &self,
+        profile: Profile,
+        root: &[u8],
+        previous: impl Iterator<Item = &'a Vec<u8>>,
+        next: impl Iterator<Item = &'a Vec<u8>> + Clone,
+    ) -> Result<Vec<u8>> {
+        // Appending eight values can also change the List length. Allow
+        // larger edits on populated nodes, but bound temporary storage
+        // and avoid processing many differences for a nearly empty node.
+        const MAX_CHANGES: usize = 32;
+        let mut changes = Vec::new();
+        let mut populated = 0;
+        for (i, (before, after)) in previous.zip(next.clone()).enumerate() {
+            populated += usize::from(!after.is_empty());
+            if before != after {
+                if changes.len() == MAX_CHANGES {
+                    return self.commit_iter(profile, next);
+                }
+                changes.push((i, before.as_slice(), after.as_slice()));
+            }
+        }
+        if changes.is_empty() {
+            return Ok(root.to_vec());
+        }
+        if changes.len() > 8 && 4 * changes.len() > populated {
+            return self.commit_iter(profile, next);
+        }
+        match profile {
+            Ipa256 => ipa::update(self, root, &changes),
+            Kzg4096 => kzg::update(root, &changes),
+        }
+    }
+    pub fn replace(
+        &self,
+        profile: Profile,
+        cells: &[Vec<u8>],
+        slot: usize,
+        old: &[u8],
+        new: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        require(
+            cells.get(slot).map(Vec::as_slice) == Some(old),
+            "unexpected old cell",
+        )?;
+        require(cells.len() <= profile.slots(), "too many cells")?;
+        self.commit_iter(
+            profile,
+            cells
+                .iter()
+                .enumerate()
+                .map(|(i, c)| if i == slot { &new } else { c }),
+        )
+    }
+    pub fn prepare(
+        &self,
+        profile: Profile,
+        root: &[u8],
+        cells: std::sync::Arc<Cells>,
+    ) -> Result<Prepared> {
+        require(
+            root.len() == profile.width() && cells.len() <= profile.slots(),
+            "invalid opening",
+        )?;
+        Ok(Prepared {
+            execution: self.clone(),
+            root: root.to_vec(),
+            evaluations: Evaluations::new(profile, &cells),
+            cells,
+        })
+    }
+    pub(crate) fn open(
+        &self,
+        profile: Profile,
+        root: &[u8],
+        cells: &[Vec<u8>],
+        i: usize,
+    ) -> Result<Vec<u8>> {
+        require(
+            root.len() == profile.width() && cells.len() <= profile.slots() && i < cells.len(),
+            "invalid opening",
+        )?;
+        Evaluations::new(profile, cells).open(self, root, &cells[i], i, 1)
+    }
+    pub fn prove_cell(
+        &self,
+        profile: Profile,
+        root: &[u8],
+        cells: &[Vec<u8>],
+        i: usize,
+    ) -> Result<Vec<u8>> {
+        let proof = self.open(profile, root, cells, i)?;
+        profile.verify(root, i, &cells[i], &proof)?;
+        Ok(proof)
+    }
+    pub fn batch_prove(
+        &self,
+        profile: Profile,
+        root: &[u8],
+        cells: &[Vec<u8>],
+        indices: &[usize],
+    ) -> Result<(Cells, Vec<u8>)> {
+        require(
+            !indices.is_empty()
+                && indices.len() <= profile.slots()
+                && cells.len() <= profile.slots()
+                && indices.iter().all(|&i| i < cells.len()),
+            "invalid batch",
+        )?;
+        let values: Cells = indices.iter().map(|&i| cells[i].clone()).collect();
+        let proof = match profile {
+            Kzg4096 => {
+                let mut data = (indices.len() as u32).to_be_bytes().to_vec();
+                let prepared = Evaluations::new(profile, cells);
+                for &i in indices {
+                    data.extend(prepared.open(self, root, &cells[i], i, 1)?)
+                }
+                data
+            }
+            Ipa256 => ipa::batch_open(self, root, cells, indices)?,
+        };
+        profile.batch_verify(root, indices, &values, &proof)?;
+        Ok((values, proof))
+    }
+}
 enum Evaluations {
     Kzg(kzg::Vector),
     Ipa(Vec<ark_ed_on_bls12_381_bandersnatch::Fr>),
@@ -218,16 +269,28 @@ impl Evaluations {
             Ipa256 => Self::Ipa(ipa::vector(cells)),
         }
     }
-    fn open(&self, root: &[u8], cell: &[u8], i: usize, concurrent: usize) -> Result<Vec<u8>> {
+    fn open(
+        &self,
+        exec: &Execution,
+        root: &[u8],
+        cell: &[u8],
+        i: usize,
+        concurrent: usize,
+    ) -> Result<Vec<u8>> {
         match self {
-            Self::Kzg(values) => Kzg4096.expand(i, cell, &kzg::open(values, i, concurrent)?),
-            Self::Ipa(values) => Ipa256.expand(i, cell, &ipa::open(root, values, i)?),
+            Self::Kzg(values) => Kzg4096.expand(
+                i,
+                cell,
+                &kzg::open(exec.kzg_profile(), values, i, concurrent)?,
+            ),
+            Self::Ipa(values) => Ipa256.expand(i, cell, &ipa::open(exec, root, values, i)?),
         }
     }
 }
 /// Reusable witness material. Like Go's prepared Open, this produces untrusted
 /// evidence. Verify each result against the caller's root before using it.
 pub struct Prepared {
+    execution: Execution,
     root: Vec<u8>,
     pub(crate) cells: std::sync::Arc<Cells>,
     evaluations: Evaluations,
@@ -244,7 +307,7 @@ impl Prepared {
     }
     pub(crate) fn open_concurrent(&self, i: usize, concurrent: usize) -> Result<Vec<u8>> {
         self.evaluations
-            .open(&self.root, self.cell(i)?, i, concurrent)
+            .open(&self.execution, &self.root, self.cell(i)?, i, concurrent)
     }
     /// Offload just the KZG quotient commitment, then check the returned opening locally.
     pub fn prove_with(&self, computer: &dyn OpeningComputer, i: usize) -> Result<Vec<u8>> {

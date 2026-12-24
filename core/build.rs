@@ -1,7 +1,7 @@
 //! Generate immutable public multiples in OUT_DIR. Store the pinned
 //! libraries' Montgomery limbs explicitly, never a native struct layout.
 #![forbid(unsafe_code)]
-#[cfg(feature = "prover-precompute")]
+#[cfg(feature = "ipa-compact")]
 #[path = "src/ipa/parameters.rs"]
 mod parameters;
 
@@ -9,19 +9,17 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/ipa/parameters.rs");
     println!("cargo:rerun-if-changed=parameters/trusted_setup_writer.bin");
-    #[cfg(feature = "prover-precompute")]
+    #[cfg(any(feature = "ipa-compact", feature = "kzg-precompute"))]
     if std::env::var("CARGO_CFG_TARGET_FAMILY").unwrap() != "wasm" {
+        #[cfg(feature = "ipa-compact")]
         generate::ipa();
-        #[cfg(feature = "native-kzg")]
+        #[cfg(feature = "kzg-precompute")]
         generate::kzg();
     }
 }
 
-#[cfg(feature = "prover-precompute")]
+#[cfg(any(feature = "ipa-compact", feature = "kzg-precompute"))]
 mod generate {
-    use ark_ec::CurveGroup;
-    use ark_ed_on_bls12_381_bandersnatch::EdwardsProjective;
-    use ark_ff::AdditiveGroup;
     use std::{
         fs::File,
         io::{BufWriter, Write},
@@ -32,9 +30,17 @@ mod generate {
         let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
         BufWriter::new(File::create(dir.join(name)).unwrap())
     }
+    #[cfg(feature = "ipa-compact")]
     pub(super) fn ipa() {
+        use ark_ec::CurveGroup;
+        use ark_ed_on_bls12_381_bandersnatch::EdwardsProjective;
+        use ark_ff::AdditiveGroup;
+        let mut bases = output("ipa-bases.bin");
         let mut out = output("ipa.bin");
         for base in super::parameters::generate() {
+            for limb in base.x.0.as_ref().iter().chain(base.y.0.as_ref()) {
+                bases.write_all(&limb.to_le_bytes()).unwrap();
+            }
             let mut shifted = EdwardsProjective::from(base);
             let mut rows = Vec::with_capacity(512);
             // Signed radix 16, nonzero magnitudes 1..=8.
@@ -53,10 +59,11 @@ mod generate {
                 }
             }
         }
+        bases.flush().unwrap();
         out.flush().unwrap();
     }
 
-    #[cfg(feature = "native-kzg")]
+    #[cfg(feature = "kzg-precompute")]
     pub(super) fn kzg() {
         use ::kzg::{G1Affine, G1};
         use rust_kzg_blst::types::g1::FsG1Affine;

@@ -177,8 +177,11 @@ impl Candidate {
         json::encode(self)
     }
     pub fn import(&self) -> Result<Writer> {
+        self.import_with(&Execution::default())
+    }
+    pub fn import_with(&self, execution: &Execution) -> Result<Writer> {
         let root = self.validate_structure()?;
-        let mut w = Writer::build(self.state.clone())?;
+        let mut w = execution.writer(self.state.clone())?;
         require(
             root == w.root && self.nodes.len() == w.index.node_count(),
             "candidate root or node count mismatch",
@@ -212,7 +215,19 @@ pub struct Writer {
     previous: String,
     state: Arc<OnceLock<State>>,
 }
+impl Execution {
+    pub fn writer(&self, state: State) -> Result<Writer> {
+        let (index, root) = Index::build(self, state)?;
+        Ok(Writer::from_index(index, root, None))
+    }
+    pub fn recover(&self, root: &Cid, src: &dyn Lookup, max: usize) -> Result<Writer> {
+        self.writer(self.snapshot(root, src, max)?)
+    }
+}
 impl Writer {
+    pub fn execution(&self) -> &Execution {
+        &self.index.execution
+    }
     pub fn root(&self) -> &Cid {
         &self.root
     }
@@ -237,11 +252,10 @@ impl Writer {
         Ok(None)
     }
     pub fn build(state: State) -> Result<Self> {
-        let (index, root) = Index::build(state)?;
-        Ok(Self::from_index(index, root, None))
+        Execution::default().writer(state)
     }
     pub fn recover(root: &Cid, src: &dyn Lookup, max: usize) -> Result<Self> {
-        Self::build(snapshot(root, src, max)?)
+        Execution::default().recover(root, src, max)
     }
     fn from_index(index: Index, root: Cid, base: Option<&Writer>) -> Self {
         if let Some(old) = base {

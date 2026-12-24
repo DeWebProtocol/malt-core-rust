@@ -86,7 +86,7 @@ pub(crate) fn verify(root: &[u8], i: usize, value: Fr, witness: &[u8]) -> Result
     )
 }
 
-#[cfg(feature = "prover-precompute")]
+#[cfg(feature = "kzg-precompute")]
 pub(super) mod precomputed {
     use super::*;
 

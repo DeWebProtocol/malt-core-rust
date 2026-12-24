@@ -79,7 +79,10 @@ pub(crate) fn update(root: &[u8], changes: &[(usize, &[u8], &[u8])]) -> Result<V
     backend::update(root, &points, &deltas)
 }
 
-pub(crate) fn commit<'a>(cells: impl Iterator<Item = &'a Vec<u8>> + Clone) -> Result<Vec<u8>> {
+pub(crate) fn commit<'a>(
+    _profile: crate::KzgProfile,
+    cells: impl Iterator<Item = &'a Vec<u8>> + Clone,
+) -> Result<Vec<u8>> {
     let base = bases()?;
     let (indices, s): (Vec<_>, Vec<_>) = cells
         .enumerate()
@@ -88,10 +91,12 @@ pub(crate) fn commit<'a>(cells: impl Iterator<Item = &'a Vec<u8>> + Clone) -> Re
         .unzip();
     #[cfg(all(
         feature = "native-kzg",
-        feature = "prover-precompute",
+        feature = "kzg-precompute",
         not(target_family = "wasm")
     ))]
-    if indices.len() >= backend::precomputed::MIN_TERMS {
+    if _profile == crate::KzgProfile::Precomputed
+        && indices.len() >= backend::precomputed::MIN_TERMS
+    {
         return Ok(backend::precomputed::commit(base, &indices, &s));
     }
     let b: Vec<_> = indices.into_iter().map(|i| base[i]).collect();
@@ -118,7 +123,12 @@ impl Vector {
         Self { values, occupied }
     }
 }
-pub(crate) fn open(vector: &Vector, i: usize, _concurrent: usize) -> Result<Vec<u8>> {
+pub(crate) fn open(
+    _profile: crate::KzgProfile,
+    vector: &Vector,
+    i: usize,
+    _concurrent: usize,
+) -> Result<Vec<u8>> {
     // Validate the entire pinned file once, then decode only the unit
     // openings actually requested. A single read often touches just one.
     static CHECKED: OnceLock<Result<()>> = OnceLock::new();
@@ -155,10 +165,12 @@ pub(crate) fn open(vector: &Vector, i: usize, _concurrent: usize) -> Result<Vec<
     coeff[at] = diagonal / z[i];
     #[cfg(all(
         feature = "native-kzg",
-        feature = "prover-precompute",
+        feature = "kzg-precompute",
         not(target_family = "wasm")
     ))]
-    if indices.len() >= backend::precomputed::MIN_TERMS {
+    if _profile == crate::KzgProfile::Precomputed
+        && indices.len() >= backend::precomputed::MIN_TERMS
+    {
         return backend::precomputed::opening(base, &indices, &coeff, unit, values[i], _concurrent);
     }
     let mut b: Vec<_> = indices.iter().map(|&j| base[j]).collect();
@@ -182,7 +194,7 @@ pub(crate) fn parameters() -> Result<&'static [u8]> {
 #[cfg(all(
     test,
     feature = "native-kzg",
-    feature = "prover-precompute",
+    feature = "kzg-precompute",
     not(target_family = "wasm")
 ))]
 #[test]

@@ -35,8 +35,10 @@ jobs:
       - run: cargo clippy --locked -p malt-core -p malt-host -p malt-cuda --all-targets --all-features -- -D warnings
       - run: cargo test --locked --release
       - run: cargo test --locked --release -p malt-cuda
-      - run: cargo test --locked --release -p malt-core --features ipa-precompute --test incremental --test conformance --test parallel
-      - run: cargo test --locked --release -p malt-core --no-default-features --test conformance --test parallel
+      - run: cargo test --locked --release -p malt-core --features ipa-precompute --test profiles --test incremental --test conformance --test parallel
+      - run: cargo test --locked --release -p malt-core --no-default-features --test profiles --test conformance --test parallel
+      - run: cargo check --locked -p malt-core --no-default-features --features ipa-compact
+      - run: cargo check --locked -p malt-core --no-default-features --features kzg-precompute
       - run: cargo build --locked --release --target wasm32-unknown-unknown -p malt-core --example conformance
       - run: node --test tests/core-wasm.mjs
       - run: bindings/tests/run.sh

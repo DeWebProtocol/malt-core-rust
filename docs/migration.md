@@ -44,14 +44,15 @@ BLST's internal pool for other users of that version in the same build.
 Disable `native-kzg` with `--no-default-features -p malt-core` to run the
 arkworks KZG backend on a native target. Native IPA still uses Rayon.
 
-The default `prover-precompute` feature embeds read-only public tables
-on native targets. Cargo generates them under `OUT_DIR` from the same
+The default `ipa-compact` and `kzg-precompute` features independently
+embed read-only public tables on native targets. The latter enables
+`native-kzg`. Cargo generates them under `OUT_DIR` from the same
 pinned parameters and libraries used at runtime. Entries contain explicit
 little-endian Montgomery limbs, independent of native struct padding.
 The tables increase build time and binary size. They contain no caller
 data and are separate from the per-tree materialization budget.
 
-* With `native-kzg`, commitments and openings with at least 24 terms use
+* With `KzgProfile::Precomputed`, commitments and openings with at least 24 terms use
   shifted bases. The original Lagrange basis supplies the first digit.
   The table supplies 28 further multiples per slot (10.5 MiB). Smaller
   vectors use full-width scalars. The unit opening file is checked
@@ -60,12 +61,28 @@ data and are separate from the per-tree materialization budget.
   scratch buffer of public points for up to 1,024 rows (about 2.72 MiB).
   Larger buffers and scalar bytes are temporary. Native BLST verification
   lazily stores up to 4,096 public slot factors from the checked verifier key.
-* IPA uses 256 × 64 × 8 public multiples (8 MiB) for commitments, the
+* Embedded IPA Compact uses 256 × 64 × 8 public multiples (8 MiB) for commitments, the
   first pair of proof sums and the first two basis folds. The original
-  bases are read from this table and checked against the parameter digest.
+  bases occupy a separate contiguous 16 KiB block and are checked against
+  the parameter digest.
   Sparse sums use signed four-bit digits. Dense sums reuse alternate
   windows for signed byte digits with 128 temporary buckets per worker.
-  Later rounds and verification use the ordinary variable-base operations.
+  Later rounds and verification use ordinary variable-base operations.
+  Explicit Compact without the embedded table constructs four-bit rows
+  in memory. Direct skips the fixed-base paths.
+* IPA Fast matches the Go window selection. Slots 0 through 4 use
+  16-bit windows and slots 5 through 255 use eight-bit windows. Rust
+  stores 3,649,536 affine points at 64 bytes each (222.75 MiB), plus
+  allocation and initialization overhead. The constructor uses the
+  caller's Rayon pool and normalizes points in chunks. Cloned executions,
+  retained writers and prepared openings share these rows. The last owner
+  releases the allocation. Fast is unavailable on WebAssembly.
+* Rust callers select profiles with `Execution::new`. Methods for tree
+  construction, stored edits, retained writers, primitive commitments,
+  queries, ranges and hybrid proofs all accept the selection through the
+  execution object. Use `Candidate::import_with` or `Execution::recover`
+  to choose a new local policy when restoring state. The byte ABI continues
+  to use build defaults. Unsupported settings return an error.
 * Use `cargo test --release --locked -p malt-core --no-default-features
   --features native-kzg` to test BLST without the prover tables.
   WebAssembly always skips the native prover tables.
@@ -95,10 +112,11 @@ The cache does not carry over to an unrelated request.
 ## Consumer boundaries
 
 * The [native and WebAssembly host](../bindings/README.md) has one byte
-  interface. The default implementation runs on CPU. When the native prover
-  table is absent, the optional `ipa-precompute` feature lazily builds
-  fixed-base tables for vectors with up to eight populated cells. When
-  the native table is present, no additional sparse table is allocated.
+  interface. The default implementation runs on CPU. The optional
+  `ipa-precompute` feature also exposes `IpaProfile::Sparse`. This mode
+  lazily caches per-slot tables for commitments of up to eight populated
+  cells. It becomes the default only when enabled without an embedded IPA
+  table. Explicit Direct always bypasses sparse tables.
   These choices leave profile identifiers unchanged.
 * The [CUDA crate](../accelerators/cuda/README.md) implements the optional
   KZG opening interface. Its single stream does not replicate the Go

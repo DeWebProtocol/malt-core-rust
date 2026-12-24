@@ -28,6 +28,7 @@ enum Vertex {
     },
 }
 pub struct Graph {
+    execution: Execution,
     owner: u64,
     objects: Vec<Vertex>,
     last: Option<Snapshot>,
@@ -39,6 +40,7 @@ impl Default for Graph {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .expect("graph IDs exhausted");
         Self {
+            execution: Execution::default(),
             owner,
             objects: vec![],
             last: None,
@@ -113,6 +115,12 @@ fn differences(old: Option<&Writer>, new: &Writer) -> Vec<Change> {
         .collect()
 }
 impl Graph {
+    pub fn with_execution(execution: Execution) -> Self {
+        Self {
+            execution,
+            ..Self::default()
+        }
+    }
     fn push(&mut self, v: Vertex) -> Id {
         let id = Id {
             owner: self.owner,
@@ -328,7 +336,7 @@ impl Graph {
                     }
                     let w = match self.writer(key) {
                         Ok(old) => old.update(s)?,
-                        Err(_) => Writer::build(s)?,
+                        Err(_) => self.execution.writer(s)?,
                     };
                     let cid = w.root().clone();
                     writers.entry(cid.clone()).or_insert_with(|| Arc::new(w));

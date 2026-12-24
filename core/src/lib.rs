@@ -11,6 +11,8 @@ fn require(ok: bool, why: &'static str) -> Result<()> {
     }
 }
 
+mod execution;
+pub use execution::{Execution, IpaProfile, KzgProfile};
 mod identity;
 pub use identity::*;
 pub mod commitment;

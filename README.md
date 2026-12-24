@@ -120,13 +120,49 @@ The default `native-kzg` feature uses BLST on native targets. Use
 KZG implementation used on WebAssembly. Both paths use the same parameters
 and proof encoding.
 
-Native builds enable `prover-precompute` by default. Cargo generates
-read-only public tables at build time so the first proof can use them
-immediately. They add 8 MiB for IPA and 10.5 MiB for native KZG to a
-binary linking both backends. For a smaller Rust binary, set `default-features = false, features = ["native-kzg"]`
-on the `malt-core` dependency to retain BLST without the prover tables.
-WebAssembly skips these tables. See [migration notes](docs/migration.md)
-for memory bounds and feature interactions.
+### Runtime execution profiles
+
+Use `Execution` to select IPA and KZG independently. These are local
+resource choices. The descriptor, root, and proof bytes remain identical.
+The convenience APIs use `Execution::default()`. An explicit execution
+can be shared between requests and between threads.
+
+```rust
+use malt_core::{tree::Nodes, Cid, Descriptor, Execution, IpaProfile,
+                KzgProfile, Profile, Result, tree::State};
+
+fn example() -> Result<()> {
+    let exec = Execution::new(IpaProfile::Compact, KzgProfile::Direct)?;
+    let mut state = State::new(Descriptor::list(Profile::Ipa256));
+    let key = 0u64.to_be_bytes();
+    state.insert(key, Cid::raw(b"entry"));
+    let mut nodes = Nodes::default();
+    let root = exec.build(&state, &mut nodes)?;
+    exec.prove(&root, &key, &nodes)?.verify(&root, &key)?;
+    Ok(())
+}
+```
+
+| Choice | Fixed-base table | When allocated |
+|---|---:|---|
+| `IpaProfile::Direct` | None | Uses ordinary MSM |
+| `IpaProfile::Compact` | 8 MiB | Embedded by default on native builds, otherwise generated at construction |
+| `IpaProfile::Fast` | 222.75 MiB | Constructed on request on native targets |
+| `KzgProfile::Direct` | None | Uses full-width scalars |
+| `KzgProfile::Precomputed` | 10.5 MiB | Requires native `kzg-precompute` |
+
+The default native build selects Compact and Precomputed. WebAssembly
+defaults to Direct for both. Clone an execution to share its tables.
+Create Fast once per service and measure its initialization cost and
+resident memory before deploying it. Use `exec.writer(state)` for retained
+edits and `exec.prove_many(...)` or `exec.execute(...)` for queries.
+A retained writer exposes its selection through `writer.execution()`.
+
+Cargo features `ipa-compact` and `kzg-precompute` independently embed
+the two tables on native targets. Runtime selection cannot shrink a
+binary. Set `default-features = false, features = ["native-kzg"]` to
+retain BLST without either embedded table. See the
+[migration notes](docs/migration.md) for further configuration details.
 
 For a deployment restricted to the build CPU, enable the optional
 `native-asm` feature on `malt-core` or `malt-host`. It enables the

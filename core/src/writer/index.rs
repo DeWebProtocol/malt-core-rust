@@ -55,6 +55,7 @@ struct Stored {
 
 #[derive(Clone, Debug)]
 pub(super) struct Index {
+    pub execution: Execution,
     pub descriptor: Descriptor,
     pub entries: RedBlackTreeMapSync<Coordinate, Entry>,
     pub payload: Option<Cid>,
@@ -115,8 +116,9 @@ fn binding_cost(e: &Entry) -> u64 {
     256 + 2 * (e.label.len() + e.target.bytes().len()) as u64
 }
 impl Index {
-    pub fn build(state: State) -> Result<(Self, Cid)> {
+    pub fn build(execution: &Execution, state: State) -> Result<(Self, Cid)> {
         let mut index = Self {
+            execution: execution.clone(),
             descriptor: state.descriptor,
             entries: RedBlackTreeMapSync::new_sync(),
             payload: state.payload_cid.clone(),
@@ -128,7 +130,7 @@ impl Index {
         let mut items = state.coordinates()?;
         let keys: Vec<_> = items.iter().map(|(k, _)| *k).collect();
         State::sort_entries(&mut items)?;
-        let root = state.build_ordered(&items, &mut index)?;
+        let root = state.build_ordered(execution, &items, &mut index)?;
         for (k, e) in keys.into_iter().zip(state.entries) {
             index.set(k, Some(e));
         }
@@ -327,8 +329,11 @@ impl Index {
         }
         check_vector(&r, cells.iter(), budget)?;
         let commitment = match (old, prior) {
-            (Some(r), Some(before)) => p.recommit(&r.commitment, before.iter(), cells.iter())?,
-            _ => p.commit_iter(cells.iter())?,
+            (Some(r), Some(before)) => {
+                self.execution
+                    .recommit(p, &r.commitment, before.iter(), cells.iter())?
+            }
+            _ => self.execution.commit_iter(p, cells.iter())?,
         };
         let key = NodeRef { commitment, ..r };
         let mut cell = vec![2];
@@ -338,7 +343,7 @@ impl Index {
     }
     fn store(&mut self, template: &NodeRef, cells: Cells) -> Result<Vec<u8>> {
         let r = NodeRef {
-            commitment: template.profile.commit(&cells)?,
+            commitment: self.execution.commit(template.profile, &cells)?,
             ..*template
         };
         let mut cell = vec![2];

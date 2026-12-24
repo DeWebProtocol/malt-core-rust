@@ -9,16 +9,7 @@ type Changes<'a> = &'a [(Coordinate, &'a Change)];
 /// Removing the List tail can also require the rightmost surviving path.
 /// All input checks precede output. A failed Updater may leave unreachable nodes.
 pub fn apply(root: &Cid, delta: &Delta, source: &dyn Lookup, out: &mut dyn Updater) -> Result<Cid> {
-    let mut edit = Edit::new(root, source)?;
-    let changes = delta.ordered(edit.d)?;
-    if changes.is_empty() && delta.payload_cid.is_none() && delta.count.is_none() {
-        return Ok(root.clone());
-    }
-    let cells = match edit.d.layout {
-        Layout::Map => edit.map(&edit.root.clone(), 0, &changes)?,
-        Layout::List => edit.list(delta, &changes)?,
-    };
-    edit.finish(cells, out)
+    Execution::default().apply(root, delta, source, out)
 }
 
 /// Append a nonempty contiguous suffix and return the candidate Root and first index.
@@ -28,42 +19,12 @@ pub fn append(
     source: &dyn Lookup,
     out: &mut dyn Updater,
 ) -> Result<(Cid, u64)> {
-    require(
-        !targets.is_empty() && targets.len() <= 1 << 20,
-        "invalid append batch",
-    )?;
-    let mut edit = Edit::new(root, source)?;
-    let (meta, cells) = edit.sequence()?;
-    let first = meta.count;
-    let end = first
-        .checked_add(targets.len() as u64)
-        .ok_or("List overflow")?;
-    let delta = Delta {
-        changes: (first..end)
-            .zip(targets)
-            .map(|(i, c)| Change {
-                label: i.to_be_bytes().to_vec(),
-                before: None,
-                after: Some(c.to_string()),
-            })
-            .collect(),
-        ..Delta::default()
-    };
-    let next = edit.update_list(meta, cells, &delta, &delta.ordered(edit.d)?)?;
-    Ok((edit.finish(next, out)?, first))
+    Execution::default().append(root, targets, source, out)
 }
 
 /// Remove every binding at or above count without reading discarded subtrees.
 pub fn truncate(root: &Cid, count: u64, source: &dyn Lookup, out: &mut dyn Updater) -> Result<Cid> {
-    apply(
-        root,
-        &Delta {
-            count: Some(count),
-            ..Delta::default()
-        },
-        source,
-        out,
-    )
+    Execution::default().truncate(root, count, source, out)
 }
 
 /// Replace or clear the opaque List payload. Only the root vector is needed.
@@ -73,18 +34,96 @@ pub fn set_payload(
     source: &dyn Lookup,
     out: &mut dyn Updater,
 ) -> Result<Cid> {
-    apply(
-        root,
-        &Delta {
-            payload_cid: Some(payload.map(ToString::to_string).unwrap_or_default()),
-            ..Delta::default()
-        },
-        source,
-        out,
-    )
+    Execution::default().set_payload(root, payload, source, out)
 }
 
+impl Execution {
+    pub fn apply(
+        &self,
+        root: &Cid,
+        delta: &Delta,
+        source: &dyn Lookup,
+        out: &mut dyn Updater,
+    ) -> Result<Cid> {
+        let mut edit = Edit::new(self, root, source)?;
+        let changes = delta.ordered(edit.d)?;
+        if changes.is_empty() && delta.payload_cid.is_none() && delta.count.is_none() {
+            return Ok(root.clone());
+        }
+        let cells = match edit.d.layout {
+            Layout::Map => edit.map(&edit.root.clone(), 0, &changes)?,
+            Layout::List => edit.list(delta, &changes)?,
+        };
+        edit.finish(cells, out)
+    }
+    pub fn append(
+        &self,
+        root: &Cid,
+        targets: &[Cid],
+        source: &dyn Lookup,
+        out: &mut dyn Updater,
+    ) -> Result<(Cid, u64)> {
+        require(
+            !targets.is_empty() && targets.len() <= 1 << 20,
+            "invalid append batch",
+        )?;
+        let mut edit = Edit::new(self, root, source)?;
+        let (meta, cells) = edit.sequence()?;
+        let first = meta.count;
+        let end = first
+            .checked_add(targets.len() as u64)
+            .ok_or("List overflow")?;
+        let delta = Delta {
+            changes: (first..end)
+                .zip(targets)
+                .map(|(i, c)| Change {
+                    label: i.to_be_bytes().to_vec(),
+                    before: None,
+                    after: Some(c.to_string()),
+                })
+                .collect(),
+            ..Delta::default()
+        };
+        let next = edit.update_list(meta, cells, &delta, &delta.ordered(edit.d)?)?;
+        Ok((edit.finish(next, out)?, first))
+    }
+    pub fn truncate(
+        &self,
+        root: &Cid,
+        count: u64,
+        source: &dyn Lookup,
+        out: &mut dyn Updater,
+    ) -> Result<Cid> {
+        self.apply(
+            root,
+            &Delta {
+                count: Some(count),
+                ..Delta::default()
+            },
+            source,
+            out,
+        )
+    }
+    pub fn set_payload(
+        &self,
+        root: &Cid,
+        payload: Option<&Cid>,
+        source: &dyn Lookup,
+        out: &mut dyn Updater,
+    ) -> Result<Cid> {
+        self.apply(
+            root,
+            &Delta {
+                payload_cid: Some(payload.map(ToString::to_string).unwrap_or_default()),
+                ..Delta::default()
+            },
+            source,
+            out,
+        )
+    }
+}
 struct Edit<'a> {
+    execution: &'a Execution,
     d: Descriptor,
     root: NodeRef,
     source: &'a dyn Lookup,
@@ -95,9 +134,10 @@ struct Edit<'a> {
 }
 
 impl<'a> Edit<'a> {
-    fn new(root: &Cid, source: &'a dyn Lookup) -> Result<Self> {
+    fn new(execution: &'a Execution, root: &Cid, source: &'a dyn Lookup) -> Result<Self> {
         let (d, root) = root.checked()?;
         Ok(Self {
+            execution,
             d,
             root,
             source,
@@ -118,7 +158,7 @@ impl<'a> Edit<'a> {
         let cells = self.source.get_node(r)?;
         check_cells(r, &cells, &mut self.reads)?;
         require(
-            r.profile.commit(&cells)? == r.commitment,
+            self.execution.commit(r.profile, &cells)? == r.commitment,
             "incorrect vector commitment",
         )?;
         self.loaded.put_node(r.clone(), cells.clone())?;
@@ -136,10 +176,10 @@ impl<'a> Edit<'a> {
                     .map(|v| (r, v))
             }) {
                 Some((r, prior)) => {
-                    r.profile
-                        .recommit(&r.commitment, prior.iter(), cells.iter())?
+                    self.execution
+                        .recommit(r.profile, &r.commitment, prior.iter(), cells.iter())?
                 }
-                None => self.d.vc_profile.commit(&cells)?,
+                None => self.execution.commit(self.d.vc_profile, &cells)?,
             },
             ..self.root
         };
@@ -253,6 +293,7 @@ impl<'a> Edit<'a> {
                 let entries: Vec<_> = live.iter().map(|(k, e)| (*k, e)).collect();
                 let budget = AtomicUsize::new(self.writes);
                 let mut builder = Builder {
+                    execution: self.execution,
                     d,
                     out: &mut self.pending,
                     meta: Metadata::default(),

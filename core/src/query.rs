@@ -255,13 +255,21 @@ impl Job {
     }
 }
 
-#[derive(Default)]
-struct Work {
+struct Work<'a> {
+    execution: &'a Execution,
     bytes: usize,
     prepared: HashMap<NodeRef, commitment::Prepared>,
     proofs: HashMap<Slot, Vec<u8>>,
 }
-impl Work {
+impl<'a> Work<'a> {
+    fn new(execution: &'a Execution) -> Self {
+        Self {
+            execution,
+            bytes: 0,
+            prepared: HashMap::new(),
+            proofs: HashMap::new(),
+        }
+    }
     fn load(&mut self, src: &dyn Lookup, r: &NodeRef) -> Result<Arc<commitment::Cells>> {
         if let Some(prepared) = self.prepared.get(r) {
             return Ok(prepared.cells.clone());
@@ -270,8 +278,11 @@ impl Work {
         let mut left = MAX_BYTES - self.bytes;
         check_cells(r, &cells, &mut left)?;
         self.bytes = MAX_BYTES - left;
-        self.prepared
-            .insert(r.clone(), r.profile.prepare(&r.commitment, cells.clone())?);
+        self.prepared.insert(
+            r.clone(),
+            self.execution
+                .prepare(r.profile, &r.commitment, cells.clone())?,
+        );
         Ok(cells)
     }
     fn plan(&mut self, root: &Cid, label: &[u8], src: &dyn Lookup) -> Result<(Binding, Vec<Job>)> {
@@ -376,17 +387,7 @@ impl Work {
     }
 }
 pub fn prove(root: &Cid, label: &[u8], src: &dyn Lookup) -> Result<Binding> {
-    let mut work = Work::default();
-    let (mut binding, jobs) = work.plan(root, label, src)?;
-    let paired = jobs.len() >= 2 && jobs[0].metadata && jobs[1].depth == 0;
-    let opened = parallel::map(jobs.len(), |j| {
-        let (node, i) = &jobs[j].slot;
-        work.prepared[node].open_concurrent(*i, if paired && j < 2 { 2 } else { 1 })
-    });
-    for (job, bytes) in jobs.into_iter().zip(opened) {
-        job.assign(&mut binding, bytes?);
-    }
-    Ok(binding)
+    Execution::default().prove(root, label, src)
 }
 
 /// Prove an ordered batch of labels against one root and storage snapshot.
@@ -400,11 +401,7 @@ pub fn prove_many(
     labels: &[impl AsRef<[u8]>],
     src: &dyn Lookup,
 ) -> Result<Vec<Binding>> {
-    require(
-        !labels.is_empty() && labels.len() <= MAX_RANGE as usize,
-        "invalid binding count",
-    )?;
-    Work::default().batch(root, labels.iter(), src, &mut Budget::default())
+    Execution::default().prove_many(root, labels, src)
 }
 
 /// Verify the ordered output of prove_many. Every label is routed and
@@ -538,66 +535,13 @@ impl Binding {
     }
 }
 pub fn execute(q: &Request, src: &dyn Lookup) -> Result<Response> {
-    execute_with_roots(q, |_| Ok(src))
+    Execution::default().execute(q, src)
 }
 pub fn execute_with_roots<'a>(
     q: &Request,
     lookup: impl Fn(&Cid) -> Result<&'a dyn Lookup>,
 ) -> Result<Response> {
-    let mut current = q.validate()?;
-    let mut out = Response {
-        profile: q.profile.clone(),
-        ..Default::default()
-    };
-    let mut budget = Budget::default();
-    for (at, label) in q.steps.iter().enumerate() {
-        let b = prove(&current, &label.0, lookup(&current)?)?;
-        budget.charge(&b)?;
-        let target = b.target.clone();
-        out.traversal.results.push(b);
-        if let Some(cid) = target {
-            current = cid
-        } else {
-            out.absent_step = Some(at as u64);
-            return Ok(out);
-        }
-    }
-    out.resolved = current.to_string();
-    if let Some(label) = &q.label {
-        let b = prove(&current, &label.0, lookup(&current)?)?;
-        budget.charge(&b)?;
-        out.binding = Some(b)
-    }
-    if q.start.is_some() {
-        require(
-            current.checked()?.0.layout == Layout::List,
-            "range requires List",
-        )?;
-        let src = lookup(&current)?;
-        let mut work = Work::default();
-        let b = work
-            .batch(
-                &current,
-                std::iter::once(u64::MAX.to_be_bytes()),
-                src,
-                &mut budget,
-            )?
-            .pop()
-            .ok_or("missing List metadata")?;
-        let meta = b.metadata()?;
-        let segments = work.batch(
-            &current,
-            q.bounds(meta.count)?.map(u64::to_be_bytes),
-            src,
-            &mut budget,
-        )?;
-        out.range = Some(RangeResult {
-            metadata: meta,
-            metadata_evidence: b,
-            segments,
-        })
-    }
-    Ok(out)
+    Execution::default().execute_with_roots(q, lookup)
 }
 pub fn verify(q: &Request, r: &Response) -> Result<()> {
     check(q, r, true)
@@ -670,11 +614,7 @@ pub(crate) fn check(q: &Request, r: &Response, auth: bool) -> Result<()> {
 
 /// Obtain and verify extent and payload using the permanently out-of-range selector.
 pub fn read_metadata(root: &Cid, src: &dyn Lookup) -> Result<(Metadata, Binding)> {
-    let label = u64::MAX.to_be_bytes();
-    require(root.checked()?.0.layout == Layout::List, "expected List")?;
-    let b = prove(root, &label, src)?;
-    b.verify(root, &label)?;
-    Ok((b.metadata()?, b))
+    Execution::default().read_metadata(root, src)
 }
 
 /// Verifies individual segments under one previously authenticated List count.
@@ -708,5 +648,103 @@ impl<'a> RangeVerifier<'a> {
             true,
             Some(&self.verified),
         )
+    }
+}
+
+impl Execution {
+    pub fn prove(&self, root: &Cid, label: &[u8], src: &dyn Lookup) -> Result<Binding> {
+        let mut work = Work::new(self);
+        let (mut binding, jobs) = work.plan(root, label, src)?;
+        let paired = jobs.len() >= 2 && jobs[0].metadata && jobs[1].depth == 0;
+        let opened = parallel::map(jobs.len(), |j| {
+            let (node, i) = &jobs[j].slot;
+            work.prepared[node].open_concurrent(*i, if paired && j < 2 { 2 } else { 1 })
+        });
+        for (job, bytes) in jobs.into_iter().zip(opened) {
+            job.assign(&mut binding, bytes?);
+        }
+        Ok(binding)
+    }
+    pub fn prove_many(
+        &self,
+        root: &Cid,
+        labels: &[impl AsRef<[u8]>],
+        src: &dyn Lookup,
+    ) -> Result<Vec<Binding>> {
+        require(
+            !labels.is_empty() && labels.len() <= MAX_RANGE as usize,
+            "invalid binding count",
+        )?;
+        Work::new(self).batch(root, labels.iter(), src, &mut Budget::default())
+    }
+    pub fn execute(&self, q: &Request, src: &dyn Lookup) -> Result<Response> {
+        self.execute_with_roots(q, |_| Ok(src))
+    }
+    pub fn execute_with_roots<'a>(
+        &self,
+        q: &Request,
+        lookup: impl Fn(&Cid) -> Result<&'a dyn Lookup>,
+    ) -> Result<Response> {
+        let mut current = q.validate()?;
+        let mut out = Response {
+            profile: q.profile.clone(),
+            ..Default::default()
+        };
+        let mut budget = Budget::default();
+        for (at, label) in q.steps.iter().enumerate() {
+            let b = self.prove(&current, &label.0, lookup(&current)?)?;
+            budget.charge(&b)?;
+            let target = b.target.clone();
+            out.traversal.results.push(b);
+            if let Some(cid) = target {
+                current = cid
+            } else {
+                out.absent_step = Some(at as u64);
+                return Ok(out);
+            }
+        }
+        out.resolved = current.to_string();
+        if let Some(label) = &q.label {
+            let b = self.prove(&current, &label.0, lookup(&current)?)?;
+            budget.charge(&b)?;
+            out.binding = Some(b)
+        }
+        if q.start.is_some() {
+            require(
+                current.checked()?.0.layout == Layout::List,
+                "range requires List",
+            )?;
+            let src = lookup(&current)?;
+            let mut work = Work::new(self);
+            let b = work
+                .batch(
+                    &current,
+                    std::iter::once(u64::MAX.to_be_bytes()),
+                    src,
+                    &mut budget,
+                )?
+                .pop()
+                .ok_or("missing List metadata")?;
+            let meta = b.metadata()?;
+            let segments = work.batch(
+                &current,
+                q.bounds(meta.count)?.map(u64::to_be_bytes),
+                src,
+                &mut budget,
+            )?;
+            out.range = Some(RangeResult {
+                metadata: meta,
+                metadata_evidence: b,
+                segments,
+            })
+        }
+        Ok(out)
+    }
+    pub fn read_metadata(&self, root: &Cid, src: &dyn Lookup) -> Result<(Metadata, Binding)> {
+        let label = u64::MAX.to_be_bytes();
+        require(root.checked()?.0.layout == Layout::List, "expected List")?;
+        let b = self.prove(root, &label, src)?;
+        b.verify(root, &label)?;
+        Ok((b.metadata()?, b))
     }
 }

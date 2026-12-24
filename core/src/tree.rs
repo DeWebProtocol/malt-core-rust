@@ -262,10 +262,11 @@ impl State {
         Ok(items)
     }
     pub fn build(&self, out: &mut dyn Updater) -> Result<Cid> {
-        self.build_ordered(&self.ordered()?, out)
+        Execution::default().build(self, out)
     }
     pub(crate) fn build_ordered(
         &self,
+        execution: &Execution,
         items: &[(Coordinate, &Entry)],
         out: &mut dyn Updater,
     ) -> Result<Cid> {
@@ -275,6 +276,7 @@ impl State {
             _ => 0,
         };
         let mut builder = Builder {
+            execution,
             d,
             out,
             meta: Metadata {
@@ -288,6 +290,7 @@ impl State {
     }
 }
 struct Builder<'a> {
+    execution: &'a Execution,
     d: Descriptor,
     out: &'a mut dyn Updater,
     meta: Metadata,
@@ -346,6 +349,7 @@ impl Builder<'_> {
                 let (i, group) = chunk[j];
                 let mut staged = Staged::default();
                 let mut child = Builder {
+                    execution: self.execution,
                     d,
                     out: &mut staged,
                     meta: Metadata::default(),
@@ -377,7 +381,7 @@ impl Builder<'_> {
                 b.checked_sub(MAX_BYTES - left)
             })
             .map_err(|_| "node budget")?;
-        r.commitment = p.commit(&cells)?;
+        r.commitment = self.execution.commit(p, &cells)?;
         let commitment = r.commitment.clone();
         self.out.put_node(r, Arc::new(cells))?;
         Ok(commitment)
@@ -387,22 +391,30 @@ impl Builder<'_> {
 /// Recover labels and validate the complete canonical representation, including
 /// shared subtrees, prefix routing, sparse gaps, collapse and List padding.
 pub fn snapshot(root: &Cid, source: &dyn Lookup, max_bindings: usize) -> Result<State> {
-    let (d, r) = root.checked()?;
-    let mut walk = Snapshot {
-        state: State::new(d),
-        source,
-        max_bindings,
-        budget: MAX_BYTES,
-        h: 0,
-        seen: Nodes::default(),
-    };
-    walk.visit(r, 0, 0)?;
-    let mut rebuilt = Nodes::default();
-    require(
-        walk.state.build(&mut rebuilt)? == *root && walk.seen == rebuilt,
-        "noncanonical snapshot",
-    )?;
-    Ok(walk.state)
+    Execution::default().snapshot(root, source, max_bindings)
+}
+impl Execution {
+    pub fn build(&self, state: &State, out: &mut dyn Updater) -> Result<Cid> {
+        state.build_ordered(self, &state.ordered()?, out)
+    }
+    pub fn snapshot(&self, root: &Cid, source: &dyn Lookup, max_bindings: usize) -> Result<State> {
+        let (d, r) = root.checked()?;
+        let mut walk = Snapshot {
+            state: State::new(d),
+            source,
+            max_bindings,
+            budget: MAX_BYTES,
+            h: 0,
+            seen: Nodes::default(),
+        };
+        walk.visit(r, 0, 0)?;
+        let mut rebuilt = Nodes::default();
+        require(
+            self.build(&walk.state, &mut rebuilt)? == *root && walk.seen == rebuilt,
+            "noncanonical snapshot",
+        )?;
+        Ok(walk.state)
+    }
 }
 struct Snapshot<'a> {
     state: State,

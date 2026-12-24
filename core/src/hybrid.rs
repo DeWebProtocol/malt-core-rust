@@ -1,7 +1,7 @@
 //! Negotiated List range projection. Both endpoints enforce their own policy.
 use crate::{
     commitment::Cells,
-    query::{self, Budget, Request, MAX_RANGE},
+    query::{Budget, Request, MAX_RANGE},
     tree::*,
     wire::{Answer, Reader},
     *,
@@ -42,6 +42,7 @@ pub struct Verified {
 
 enum Channel<'a> {
     Write {
+        execution: &'a Execution,
         src: &'a dyn Lookup,
         out: Vec<u8>,
         remaining: usize,
@@ -90,10 +91,10 @@ impl Channel<'_> {
                 },
         )?;
         match self {
-            Self::Write { out, .. } => {
+            Self::Write { execution, out, .. } => {
                 let cells = cells.ok_or("missing vector")?;
                 require(cells[i] == cell, "inconsistent vector")?;
-                out.extend(p.witness(i, cell, &p.open(&r.commitment, cells, i)?)?);
+                out.extend(p.witness(i, cell, &execution.open(p, &r.commitment, cells, i)?)?);
                 Ok(())
             }
             Self::Read(reader) => {
@@ -212,7 +213,10 @@ impl Transfer<'_> {
         if page.h == 0 {
             self.result.committed_pages += 1
         }
-        p.commit(&vector)
+        match &self.io {
+            Channel::Write { execution, .. } => execution.commit(p, &vector),
+            Channel::Read(_) => p.commit(&vector),
+        }
     }
     fn benefit(&self, p: Profile, page: Page, v: &Cells) -> (u64, i64) {
         let n = page.end.min(self.query.end) - page.base.max(self.query.start);
@@ -462,37 +466,44 @@ fn transfer<'a>(
     Ok((t.io, t.result))
 }
 pub fn prove(q: &Request, src: &dyn Lookup, policy: Policy) -> Result<Vec<u8>> {
-    q.validate()?;
-    require(q.start.is_some(), "range required")?;
-    let path = Request {
-        operation: "resolve".into(),
-        start: None,
-        end: None,
-        ..q.clone()
-    };
-    let prefix = query::execute(&path, src)?;
-    let mut out = HEADER.to_vec();
-    out.extend(wire::encode(&path, &prefix)?);
-    require(out.len() <= MAX_BYTES, "oversized hybrid path")?;
-    if prefix.absent_step.is_some() {
-        return Ok(out);
+    Execution::default().prove_hybrid(q, src, policy)
+}
+impl Execution {
+    pub fn prove_hybrid(&self, q: &Request, src: &dyn Lookup, policy: Policy) -> Result<Vec<u8>> {
+        q.validate()?;
+        require(q.start.is_some(), "range required")?;
+        let path = Request {
+            operation: "resolve".into(),
+            start: None,
+            end: None,
+            ..q.clone()
+        };
+        let prefix = self.execute(&path, src)?;
+        let mut out = HEADER.to_vec();
+        out.extend(wire::encode(&path, &prefix)?);
+        require(out.len() <= MAX_BYTES, "oversized hybrid path")?;
+        if prefix.absent_step.is_some() {
+            return Ok(out);
+        }
+        let mut budget = Budget::default();
+        for b in &prefix.traversal.results {
+            budget.charge(b)?
+        }
+        let io = Channel::Write {
+            execution: self,
+            src,
+            out,
+            remaining: MAX_BYTES,
+            budget,
+        };
+        let (Channel::Write { out, .. }, _) =
+            transfer(io, q, prefix.resolved.parse()?, policy, None)?
+        else {
+            unreachable!()
+        };
+        require(out.len() <= MAX_BYTES, "oversized hybrid proof")?;
+        Ok(out)
     }
-    let mut budget = Budget::default();
-    for b in &prefix.traversal.results {
-        budget.charge(b)?
-    }
-    let io = Channel::Write {
-        src,
-        out,
-        remaining: MAX_BYTES,
-        budget,
-    };
-    let (Channel::Write { out, .. }, _) = transfer(io, q, prefix.resolved.parse()?, policy, None)?
-    else {
-        unreachable!()
-    };
-    require(out.len() <= MAX_BYTES, "oversized hybrid proof")?;
-    Ok(out)
 }
 pub fn verify(
     q: &Request,

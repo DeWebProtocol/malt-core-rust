@@ -5,8 +5,9 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-default = ["native-kzg", "prover-precompute"]
-prover-precompute = ["dep:ark-ec", "dep:ark-ff", "dep:ark-ed-on-bls12-381-bandersnatch", "dep:sha2"]
+default = ["kzg-precompute", "ipa-compact"]
+kzg-precompute = ["native-kzg"]
+ipa-compact = ["dep:ark-ec", "dep:ark-ff", "dep:ark-ed-on-bls12-381-bandersnatch", "dep:sha2"]
 native-kzg = ["dep:blst", "dep:kzg", "dep:rust-kzg-blst"]
 ipa-precompute = []
 native-asm = ["ark-ff/asm"]

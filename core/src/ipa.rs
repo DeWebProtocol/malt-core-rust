@@ -34,9 +34,9 @@ fn decode(raw: &[u8]) -> Result<Point> {
 fn bases() -> Result<&'static [Point]> {
     static SRS: OnceLock<Result<Vec<Point>>> = OnceLock::new();
     SRS.get_or_init(|| {
-        #[cfg(all(feature = "prover-precompute", not(target_family = "wasm")))]
-        let points: Vec<_> = (0..256).map(|i| precomputed::point(i, 0, 1)).collect();
-        #[cfg(any(not(feature = "prover-precompute"), target_family = "wasm"))]
+        #[cfg(all(feature = "ipa-compact", not(target_family = "wasm")))]
+        let points = precomputed::original();
+        #[cfg(any(not(feature = "ipa-compact"), target_family = "wasm"))]
         let points = parameters::generate();
         let mut digest = Sha256::new().chain_update(b"malt.ipa-parameters/v1\0");
         for p in points.iter().chain([&q()]) {
@@ -77,10 +77,7 @@ fn dot(a: &[Fr], b: &[Fr]) -> Fr {
     a.iter().zip(b).map(|(x, y)| *x * y).sum()
 }
 // Portable, opt-in sparse commitments without an embedded prover table.
-#[cfg(all(
-    feature = "ipa-precompute",
-    any(not(feature = "prover-precompute"), target_family = "wasm")
-))]
+#[cfg(feature = "ipa-precompute")]
 fn fixed_table(
     bases: &[Point],
     i: usize,
@@ -134,47 +131,52 @@ fn fixed_table(
     })
 }
 
-pub(crate) fn update(root: &[u8], changes: &[(usize, &[u8], &[u8])]) -> Result<Vec<u8>> {
+pub(crate) fn update(
+    exec: &crate::Execution,
+    root: &[u8],
+    changes: &[(usize, &[u8], &[u8])],
+) -> Result<Vec<u8>> {
     let bases = bases()?;
-    let (points, deltas): (Vec<_>, Vec<_>) = changes
+    let terms: Vec<_> = changes
         .iter()
-        .map(|&(i, old, new)| (bases[i], scalar(new) - scalar(old)))
-        .unzip();
+        .map(|&(i, old, new)| (i, scalar(new) - scalar(old)))
+        .collect();
     Ok(encode(
-        (decode(root)? + msm(&points, &deltas)).into_affine(),
+        (decode(root)? + sum(exec, bases, &terms)).into_affine(),
     ))
 }
 
-#[cfg(all(feature = "prover-precompute", not(target_family = "wasm")))]
-pub(crate) fn commit<'a>(cells: impl Iterator<Item = &'a Vec<u8>> + Clone) -> Result<Vec<u8>> {
-    bases()?;
-    let terms: Vec<_> = cells
-        .enumerate()
-        .filter(|(_, c)| !c.is_empty())
-        .map(|(i, c)| (i, scalar(c)))
-        .collect();
-    Ok(encode(precomputed::sum(&terms).into_affine()))
+fn sum(exec: &crate::Execution, bases: &[Point], terms: &[(usize, Fr)]) -> Group {
+    if let Some(table) = &exec.table {
+        return table.sum(terms);
+    }
+    let (points, scalars): (Vec<_>, Vec<_>) = terms.iter().map(|&(i, s)| (bases[i], s)).unzip();
+    msm(&points, &scalars)
 }
 
-#[cfg(any(not(feature = "prover-precompute"), target_family = "wasm"))]
-pub(crate) fn commit<'a>(cells: impl Iterator<Item = &'a Vec<u8>> + Clone) -> Result<Vec<u8>> {
+pub(crate) fn commit<'a>(
+    exec: &crate::Execution,
+    cells: impl Iterator<Item = &'a Vec<u8>> + Clone,
+) -> Result<Vec<u8>> {
     let bases = bases()?;
     // Lazy fixed-base tables are opt-in for repeated sparse writer workloads.
     // Keep the dense variable-base MSM and all verifier paths independent.
     #[cfg(feature = "ipa-precompute")]
-    if cells.clone().filter(|c| !c.is_empty()).take(9).count() <= 8 {
+    if exec.ipa_profile() == crate::IpaProfile::Sparse
+        && cells.clone().filter(|c| !c.is_empty()).take(9).count() <= 8
+    {
         let mut sum = Group::zero();
         for (i, c) in cells.enumerate().filter(|(_, c)| !c.is_empty()) {
             sum += fixed_table(bases, i).batch_mul(&[scalar(c)])[0];
         }
         return Ok(encode(sum.into_affine()));
     }
-    let (points, scalars): (Vec<_>, Vec<_>) = cells
+    let terms: Vec<_> = cells
         .enumerate()
         .filter(|(_, c)| !c.is_empty())
-        .map(|(i, c)| (bases[i], scalar(c)))
-        .unzip();
-    Ok(encode(msm(&points, &scalars).into_affine()))
+        .map(|(i, c)| (i, scalar(c)))
+        .collect();
+    Ok(encode(sum(exec, bases, &terms).into_affine()))
 }
 
 struct Transcript(Sha256);
@@ -262,23 +264,26 @@ impl Side {
     }
 }
 
-#[cfg(all(feature = "prover-precompute", not(target_family = "wasm")))]
 mod precomputed;
+pub(crate) use precomputed::Table;
 
-fn fold_basis(g: &[Point], inv: Fr, first: Fr) -> Vec<Point> {
+fn fold_basis(table: Option<&Table>, g: &[Point], inv: Fr, first: Fr) -> Vec<Point> {
     let (gl, gr) = g.split_at(g.len() / 2);
-    #[cfg(all(feature = "prover-precompute", not(target_family = "wasm")))]
-    if gl.len() >= 64 {
-        return Group::normalize_batch(&precomputed::fold(gl, inv, first));
+    if let Some(table) = table.filter(|_| gl.len() >= 64) {
+        return Group::normalize_batch(&table.fold(gl, inv, first));
     }
-    #[cfg(not(all(feature = "prover-precompute", not(target_family = "wasm"))))]
-    let _ = first;
     let ctx = ark_ec::scalar_mul::wnaf::WnafContext::new(4);
     let folded = parallel::map(gl.len(), |i| ctx.mul(Group::from(gr[i]), &inv) + gl[i]);
     Group::normalize_batch(&folded)
 }
 
-fn prove_ipa(mut tr: Transcript, c: Point, t: Fr, mut a: Vec<Fr>) -> Result<Vec<u8>> {
+fn prove_ipa(
+    table: Option<&Table>,
+    mut tr: Transcript,
+    c: Point,
+    t: Fr,
+    mut a: Vec<Fr>,
+) -> Result<Vec<u8>> {
     let mut b = coefficients(t);
     let q = tr.start(c, t, dot(&a, &b)).into_affine();
     let original = bases()?;
@@ -292,16 +297,15 @@ fn prove_ipa(mut tr: Transcript, c: Point, t: Fr, mut a: Vec<Fr>) -> Result<Vec<
         let (al, ar) = a.split_at(n);
         let (bl, br) = b.split_at(n);
         let (gl, gr) = g.split_at(n);
-        let evaluate = |side: &mut Side, g: &[Point], a: &[Fr], v: Fr, _offset: usize| {
-            #[cfg(all(feature = "prover-precompute", not(target_family = "wasm")))]
-            if n == 128 {
+        let evaluate = |side: &mut Side, g: &[Point], a: &[Fr], v: Fr, offset: usize| {
+            if let Some(table) = table.filter(|_| n == 128) {
                 let terms: Vec<_> = a
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| !s.is_zero())
-                    .map(|(i, s)| (i + _offset, *s))
+                    .map(|(i, s)| (i + offset, *s))
                     .collect();
-                let mut total = precomputed::sum(&terms);
+                let mut total = table.sum(&terms);
                 if !v.is_zero() {
                     total += q * v;
                 }
@@ -318,7 +322,7 @@ fn prove_ipa(mut tr: Transcript, c: Point, t: Fr, mut a: Vec<Fr>) -> Result<Vec<
         right.extend(r);
         // The final round emits only the folded scalar.
         if n > 1 {
-            g = std::borrow::Cow::Owned(fold_basis(&g, inv, first));
+            g = std::borrow::Cow::Owned(fold_basis(table, &g, inv, first));
             if n == 128 {
                 first = inv;
             }
@@ -372,8 +376,14 @@ fn check_ipa(mut tr: Transcript, c: Point, t: Fr, y: Fr, w: &[u8]) -> Result<()>
         "invalid IPA proof",
     )
 }
-pub(crate) fn open(root: &[u8], values: &[Fr], i: usize) -> Result<Vec<u8>> {
+pub(crate) fn open(
+    exec: &crate::Execution,
+    root: &[u8],
+    values: &[Fr],
+    i: usize,
+) -> Result<Vec<u8>> {
     prove_ipa(
+        exec.table.as_ref(),
         Transcript::new(b"malt-ipa"),
         decode(root)?,
         index(i),
@@ -420,7 +430,12 @@ fn aggregate(
     tr.append(b"E", &encode(e.into_affine()));
     Ok((t, powers, (e - d).into_affine()))
 }
-pub(crate) fn batch_open(root: &[u8], cells: &[Vec<u8>], indices: &[usize]) -> Result<Vec<u8>> {
+pub(crate) fn batch_open(
+    exec: &crate::Execution,
+    root: &[u8],
+    cells: &[Vec<u8>],
+    indices: &[usize],
+) -> Result<Vec<u8>> {
     let c = decode(root)?;
     let f = vector(cells);
     let y: Vec<_> = indices.iter().map(|&i| f[i]).collect();
@@ -447,12 +462,13 @@ pub(crate) fn batch_open(root: &[u8], cells: &[Vec<u8>], indices: &[usize]) -> R
             g[i] -= v * weights[i] * inv[j];
         }
     }
-    let d = msm(bases()?, &g).into_affine();
+    let terms: Vec<_> = g.iter().copied().enumerate().collect();
+    let d = sum(exec, bases()?, &terms).into_affine();
     let (t, coeff, point) = aggregate(&mut tr, c, d, indices, powers)?;
     let scale: Fr = coeff.iter().sum();
     let a = f.into_iter().zip(g).map(|(v, q)| v * scale - q).collect();
     let mut proof = encode(d);
-    proof.extend(prove_ipa(tr, point, t, a)?);
+    proof.extend(prove_ipa(exec.table.as_ref(), tr, point, t, a)?);
     Ok(proof)
 }
 pub(crate) fn batch_verify(
@@ -470,15 +486,16 @@ pub(crate) fn batch_verify(
     check_ipa(tr, point, t, dot(&coeff, &y), &proof[32..])
 }
 
-#[cfg(all(test, feature = "prover-precompute", not(target_family = "wasm")))]
+#[cfg(all(test, feature = "ipa-compact", not(target_family = "wasm")))]
 #[test]
 fn fixed_folds_match_direct_banderwagon_encoding() -> Result<()> {
     let original = bases()?;
+    let table = Table::compact()?;
     for first in [Fr::ONE, -Fr::ONE, scalar(b"first")] {
         let mut direct = original.to_vec();
         let mut fast = direct.clone();
         for inv in [first, scalar(b"second"), -Fr::ONE] {
-            fast = fold_basis(&fast, inv, first);
+            fast = fold_basis(Some(&table), &fast, inv, first);
             let (left, right) = direct.split_at(direct.len() / 2);
             direct = left
                 .iter()
@@ -507,10 +524,7 @@ fn tiny_sides_match_variable_base_msm() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(
-    feature = "ipa-precompute",
-    any(not(feature = "prover-precompute"), target_family = "wasm")
-))]
+#[cfg(feature = "ipa-precompute")]
 #[test]
 fn normalized_rows_match_arkworks() -> Result<()> {
     let bases = bases()?;
