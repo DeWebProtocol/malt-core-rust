@@ -7,7 +7,7 @@ publish.workspace = true
 [features]
 default = ["kzg-precompute", "ipa-compact"]
 kzg-precompute = ["native-kzg"]
-wasm-kzg-precompute = ["dep:ark-bls12-381", "dep:ark-ec", "dep:ark-ff"]
+wasm-kzg-precompute = ["dep:ark-bls12-381", "dep:ark-ec", "dep:ark-ff", "dep:sha2"]
 ipa-compact = ["dep:ark-ec", "dep:ark-ff", "dep:ark-ed-on-bls12-381-bandersnatch", "dep:sha2"]
 native-kzg = ["dep:blst", "dep:kzg", "dep:rust-kzg-blst"]
 ipa-precompute = []

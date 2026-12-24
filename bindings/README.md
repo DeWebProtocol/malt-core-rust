@@ -13,17 +13,27 @@ bindings/tests/run.sh
 ```
 
 The default WASM artifact uses KZG Direct. To build an alternative writer
-with a 7.875 MiB embedded table, run
+with optional runtime KZG acceleration, run
 
 ```sh
 cargo build --release --locked -p malt-host --target wasm32-unknown-unknown --features wasm-kzg-precompute
 ```
 
 Both builds write `target/wasm32-unknown-unknown/release/malt_host.wasm`.
-Copy each artifact before rebuilding if comparing them. They accept the same
-ABI and produce identical commitments and proofs. The table is only used by
-KZG commitments and openings. Loading the default build for verifier Workers
-avoids carrying the extra table in each verifier's linear memory.
+The feature build emits a separate 7.875 MiB `kzg-wasm.bin` in the Core
+build script's `OUT_DIR`. Use the matching Cargo build output and the
+malt-ts development builder to copy the pair. Only the expected digest is
+embedded in the module.
+
+For a KZG-only Worker use `malt_new_kzg()` in the feature build. Operation
+16 takes no inputs and returns JSON with `format` (`malt.kzg4096.shifted-12`),
+`length`, `sha256` (lowercase hex) and `installed`. Operation 17 takes only
+the raw file in slot 0. Rust checks length and SHA-256 against the build
+and retains the input allocation on success. A failed check leaves Direct
+available. Installation is once per instance, across contexts. Retained
+handles stay valid. Explicit Direct executions and verification are unaffected.
+A new instance starts without a table. The two operations and KZG-specific
+constructor are optional extensions to ABI 1.
 
 The test script runs [a C caller](tests/native.c) and [a Node caller](tests/abi.mjs).
 Load `target/release/libmalt_host.so` in a trusted native process. Instantiate

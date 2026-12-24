@@ -22,6 +22,11 @@ pub mod hybrid;
 mod ipa;
 pub mod json;
 mod kzg;
+/// Optional WASM acceleration data, pinned to this module's build.
+#[cfg(all(target_family = "wasm", kzg_table))]
+pub mod wasm_kzg {
+    pub use crate::kzg::{install, installed, TABLE_BYTES, TABLE_SHA256};
+}
 pub mod object;
 mod parallel;
 pub mod query;

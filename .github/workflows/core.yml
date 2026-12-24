@@ -43,7 +43,7 @@ jobs:
       - run: node --test tests/core-wasm.mjs
       - run: cargo build --locked --release --target wasm32-unknown-unknown -p malt-core -p malt-host --lib --example conformance --features wasm-kzg-precompute
       - run: MALT_TEST_WASM_PRECOMPUTE=1 node --test tests/core-wasm.mjs
-      - run: node bindings/tests/abi.mjs
+      - run: MALT_TEST_WASM_PRECOMPUTE=1 node bindings/tests/abi.mjs
       - run: bindings/tests/run.sh
       - run: GOWORK=off go run -p=6 ./bindings/tests/consumer.go
       - run: cargo build --locked --release --target wasm32-unknown-unknown -p malt-reference-kzg-wasm -p malt-reference-prooflist-wasm

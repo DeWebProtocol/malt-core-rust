@@ -68,9 +68,12 @@ data and are separate from the per-tree materialization budget.
   lazily stores up to 4,096 public slot factors from the checked verifier key.
 * WASM defaults to `KzgProfile::Direct`. Enabling `wasm-kzg-precompute` on
   `malt-core` or `malt-host` builds a single-threaded arkworks table and
-  selects Precomputed for that WASM artifact. The original basis supplies
+  enables deferred table installation. The original basis supplies
   the low digit. Each of 4,096 slots has 21 additional points of 96 bytes
-  at 12-bit intervals, adding 7.875 MiB to the module data. Fewer than 24
+  at 12-bit intervals, stored in a separate 7.875 MiB file. The WASM
+  instance validates its length and pinned SHA-256 before publishing
+  the immutable table. Precomputed executions (including retained ones)
+  use Direct until installation. Explicit Direct stays Direct. Fewer than 24
   terms use Direct. For 24 through 127 terms the implementation splits each
   12-bit window into two 6-bit groups to reduce the number of buckets.
   This option leaves native builds, verification and proof formats unchanged.

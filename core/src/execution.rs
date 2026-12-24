@@ -19,6 +19,7 @@ pub enum IpaProfile {
 pub enum KzgProfile {
     Direct,
     /// Requires kzg-precompute on native targets or wasm-kzg-precompute on WASM.
+    /// WASM uses Direct until the module receives its validated table.
     Precomputed,
 }
 

@@ -152,12 +152,11 @@ fn example() -> Result<()> {
 | `KzgProfile::Precomputed` | 10.5 MiB native, 7.875 MiB WASM | Native `kzg-precompute` or opt-in `wasm-kzg-precompute` |
 
 The default native build selects Compact and Precomputed. WebAssembly
-defaults to Direct for both. Build a WASM writer with
-`--features wasm-kzg-precompute` to make Precomputed the KZG default for
-that artifact. Verifiers can use the smaller default WASM artifact.
-KZG Precomputed needs no startup table build
-or external file. Cargo embeds the read-only table in the binary. First
-use touches the required pages and can allocate worker scratch space.
+defaults to Direct for both. With `--features wasm-kzg-precompute`, the
+[WASM host](bindings/README.md) starts in Direct and uses Precomputed
+after the matching external table is installed. Native builds embed
+the table at compile time. First use touches the required pages and can
+allocate worker scratch space.
 See the [memory details](docs/migration.md) when sizing worker pools.
 Clone an execution to share its tables.
 Create Fast once per service and measure its initialization cost and

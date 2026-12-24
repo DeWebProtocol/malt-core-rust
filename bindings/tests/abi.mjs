@@ -9,7 +9,8 @@ const ctx = api.malt_new()
 const text = s => new TextEncoder().encode(s)
 const json = v => text(JSON.stringify(v))
 const decode = b => new TextDecoder('utf-8', { fatal: true }).decode(b)
-function call(op, ...args) {
+const call = (op, ...args) => invoke(ctx, op, ...args)
+function invoke(ctx, op, ...args) {
   for (const [i, bytes] of args.entries()) {
     const p = api.malt_input(ctx, i, bytes.length)
     assert(p)
@@ -62,4 +63,51 @@ try {
   console.log('WASM ABI passed all 15 operations and %d verification cases', vectors.length)
 } finally {
   api.malt_free(ctx)
+}
+
+// Exercise the production module, with a handle and proof created before install.
+if (process.env.MALT_TEST_WASM_PRECOMPUTE === '1') {
+  assert(bytes.length < 4 * 1024 * 1024, 'the writer must not embed the table')
+  const { glob } = await import('node:fs/promises')
+  const { createHash } = await import('node:crypto')
+  const writer = api.malt_new_kzg()
+  const run = (op, ...args) => invoke(writer, op, ...args)
+  const info = () => JSON.parse(decode(run(16)))
+  try {
+    const meta = info()
+    assert.equal(meta.format, 'malt.kzg4096.shifted-12')
+    assert.equal(meta.length, 4096 * 21 * 96)
+    assert.equal(meta.installed, false)
+    let table
+    for await (const name of glob('target/wasm32-unknown-unknown/release/build/malt-core-*/out/kzg-wasm.bin')) {
+      const data = await readFile(name)
+      if (createHash('sha256').update(data).digest('hex') === meta.sha256) {
+        table = data
+        break
+      }
+    }
+    assert(table)
+    const entries = Array.from({ length: 64 }, (_, n) => ({
+      label: Buffer.from([n]).toString('base64'), target: { '/': 'bafkqaaa' }
+    }))
+    const state = { descriptor: { layout: 1, derivation_profile: 2, vc_profile: 1 }, entries }
+    assert.throws(() => run(3, json({ ...state, descriptor: { ...state.descriptor, vc_profile: 2 } })), /backend/)
+    const { handle, root } = JSON.parse(decode(run(3, json(state))))
+    const q = json({ profile: 'malt.authentication/5', root, steps: [], operation: 'binding', label: entries[0].label })
+    const proof = run(14, text(handle), q)
+    assert.throws(() => run(17, table.subarray(1)), /length/)
+    table[0] ^= 1
+    assert.throws(() => run(17, table), /digest/)
+    assert.equal(info().installed, false)
+    table[0] ^= 1
+    run(17, table)
+    assert.equal(info().installed, true)
+    assert.throws(() => run(17, table), /already/)
+    assert.deepEqual(run(14, text(handle), q), proof)
+    run(15, q, proof)
+    assert.equal(JSON.parse(decode(run(3, json(state)))).root, root)
+    console.log('WASM table integrity, retained handle and proof parity passed')
+  } finally {
+    api.malt_free(writer)
+  }
 }

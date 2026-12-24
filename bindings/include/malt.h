@@ -21,11 +21,18 @@ enum MaltOperation {
     MALT_DERIVE = 12,      /* one binary profile byte, label bytes -> coordinate JSON */
     MALT_QUERY = 13,       /* handle, request -> response JSON */
     MALT_PROVE = 14,       /* handle, request -> ProofList bytes */
-    MALT_VERIFY_PROOF = 15 /* caller-selected request, ProofList -> zero status if valid */
+    MALT_VERIFY_PROOF = 15, /* caller-selected request, ProofList -> zero status if valid */
+    /* WASM with wasm-kzg-precompute only. See bindings/README.md. */
+    MALT_KZG_TABLE_INFO = 16, /* no arguments -> descriptor JSON */
+    MALT_KZG_TABLE_INSTALL = 17 /* exact table bytes -> zero status when installed */
 };
 
 uint32_t malt_abi(void); /* must equal 1 */
 MaltContext *malt_new(void);
+#ifdef __wasm__
+/* Requires wasm-kzg-precompute. Rejects non-KZG writer states. */
+MaltContext *malt_new_kzg(void);
+#endif
 /* Use one live context per session, serially. Handles are decimal UTF-8
  * without a terminator and belong only to their originating context.
  * Fill each slot (0, then 1 if needed) once with exactly len bytes.

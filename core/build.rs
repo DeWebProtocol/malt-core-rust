@@ -19,6 +19,14 @@ fn main() {
         #[cfg(feature = "wasm-kzg-precompute")]
         {
             generate::wasm_kzg();
+            use sha2::{Digest, Sha256};
+            let dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let table = std::fs::read(dir.join("kzg-wasm.bin")).unwrap();
+            assert_eq!(table.len(), 4096 * window::EXTRA * 96);
+            println!(
+                "cargo:rustc-env=MALT_KZG_SHA256={:x}",
+                Sha256::digest(table)
+            );
             println!("cargo:rustc-cfg=kzg_table");
         }
     } else {

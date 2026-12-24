@@ -2,7 +2,7 @@
 //! See include/malt.h for the pointer lifetime and operation contracts.
 #![deny(unsafe_op_in_unsafe_fn)]
 use malt_core::{
-    host::{self, Computer, Verdict},
+    host::{Computer, Verdict},
     json::{self, Bytes},
     query::{self, Verification},
     wire, Coordinate, Descriptor, Profile, Result, MAX_BYTES,
@@ -49,8 +49,8 @@ fn run(computer: &mut Computer, op: u32, args: &[Option<Vec<u8>>; 2]) -> Result<
     let a = args[0].as_deref();
     let b = args[1].as_deref();
     match (op, a, b) {
-        (1, Some(state), None) => host::prepare(state),
-        (2, Some(base), Some(state)) => host::update(base, state),
+        (1, Some(state), None) => computer.prepare(state),
+        (2, Some(base), Some(state)) => computer.update(base, state),
         (3, Some(state), None) => computer.create(state),
         (4, Some(candidate), None) => computer.import(candidate),
         (5, Some(id), Some(delta)) => computer.apply(handle(id)?, delta),
@@ -63,9 +63,9 @@ fn run(computer: &mut Computer, op: u32, args: &[Option<Vec<u8>>; 2]) -> Result<
             computer.clear();
             Ok(vec![])
         }
-        (9, Some(batch), None) => Ok(host::validate_batch(batch)?.into_bytes()),
+        (9, Some(batch), None) => Ok(computer.validate_batch(batch)?.into_bytes()),
         (10, Some(batch), Some(receipt)) => {
-            Ok(host::validate_receipt(batch, receipt)?.into_bytes())
+            Ok(computer.validate_receipt(batch, receipt)?.into_bytes())
         }
         (11, Some(data), None) => verify(data),
         (12, Some(profile), Some(label)) => derive(profile, label),
@@ -87,6 +87,13 @@ fn run(computer: &mut Computer, op: u32, args: &[Option<Vec<u8>>; 2]) -> Result<
             wire::verify(&req, proof)?;
             Ok(vec![])
         }
+        #[cfg(all(target_family = "wasm", feature = "wasm-kzg-precompute"))]
+        (16, None, None) => json::encode(&serde_json::json!({
+            "format": "malt.kzg4096.shifted-12",
+            "length": malt_core::wasm_kzg::TABLE_BYTES,
+            "sha256": malt_core::wasm_kzg::TABLE_SHA256,
+            "installed": malt_core::wasm_kzg::installed(),
+        })),
         _ => Err("unknown operation or wrong arguments"),
     }
 }
@@ -98,6 +105,15 @@ pub extern "C" fn malt_abi() -> u32 {
 #[no_mangle]
 pub extern "C" fn malt_new() -> *mut Context {
     Box::into_raw(Box::default())
+}
+
+#[cfg(all(target_family = "wasm", feature = "wasm-kzg-precompute"))]
+#[no_mangle]
+pub extern "C" fn malt_new_kzg() -> *mut Context {
+    Box::into_raw(Box::new(Context {
+        computer: Computer::for_profile(Profile::Kzg4096),
+        ..Context::default()
+    }))
 }
 
 /// # Safety
@@ -131,7 +147,14 @@ pub unsafe extern "C" fn malt_call(ctx: *mut Context, op: u32) -> i32 {
         return -1;
     };
     let args = std::mem::take(&mut ctx.args);
-    match run(&mut ctx.computer, op, &args) {
+    #[cfg(all(target_family = "wasm", feature = "wasm-kzg-precompute"))]
+    let result = match (op, args) {
+        (17, [Some(bytes), None]) => malt_core::wasm_kzg::install(bytes).map(|()| Vec::new()),
+        (_, args) => run(&mut ctx.computer, op, &args),
+    };
+    #[cfg(not(all(target_family = "wasm", feature = "wasm-kzg-precompute")))]
+    let result = run(&mut ctx.computer, op, &args);
+    match result {
         Ok(value) => {
             ctx.output = value;
             0

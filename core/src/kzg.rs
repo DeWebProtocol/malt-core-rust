@@ -13,7 +13,20 @@ use ark_ff::{batch_inversion, Field, PrimeField, Zero};
 mod backend;
 #[cfg(all(target_family = "wasm", kzg_table))]
 mod window;
+#[cfg(all(target_family = "wasm", kzg_table))]
+pub use backend::precomputed::{install, installed, TABLE_BYTES, TABLE_SHA256};
 pub(crate) use backend::verify;
+
+#[cfg(kzg_table)]
+fn use_table(profile: crate::KzgProfile, terms: usize) -> bool {
+    if profile != crate::KzgProfile::Precomputed || terms < backend::precomputed::MIN_TERMS {
+        return false;
+    }
+    #[cfg(target_family = "wasm")]
+    return installed();
+    #[cfg(not(target_family = "wasm"))]
+    true
+}
 use backend::{msm, point, G1Affine};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
@@ -92,9 +105,7 @@ pub(crate) fn commit<'a>(
         .map(|(i, c)| (i, scalar(c)))
         .unzip();
     #[cfg(kzg_table)]
-    if _profile == crate::KzgProfile::Precomputed
-        && indices.len() >= backend::precomputed::MIN_TERMS
-    {
+    if use_table(_profile, indices.len()) {
         return Ok(backend::precomputed::commit(base, &indices, &s));
     }
     let b: Vec<_> = indices.into_iter().map(|i| base[i]).collect();
@@ -162,9 +173,7 @@ pub(crate) fn open(
     }
     coeff[at] = diagonal / z[i];
     #[cfg(kzg_table)]
-    if _profile == crate::KzgProfile::Precomputed
-        && indices.len() >= backend::precomputed::MIN_TERMS
-    {
+    if use_table(_profile, indices.len()) {
         return backend::precomputed::opening(base, &indices, &coeff, unit, values[i], concurrent);
     }
     let mut b: Vec<_> = indices.iter().map(|&j| base[j]).collect();

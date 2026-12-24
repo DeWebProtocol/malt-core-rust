@@ -62,6 +62,19 @@ pub extern "C" fn kzg_table_roundtrip() -> usize {
     assert_eq!(Execution::default().kzg_profile(), KzgProfile::Precomputed);
     let direct = Execution::new(IpaProfile::Direct, KzgProfile::Direct).unwrap();
     let p = Profile::Kzg4096;
+    #[cfg(feature = "wasm-kzg-precompute")]
+    {
+        // Only this test fixture embeds the data. Production loads it over the ABI.
+        assert!(!wasm_kzg::installed());
+        let cells = vec![vec![1]; 4096];
+        assert_eq!(
+            table.commit(p, &cells).unwrap(),
+            direct.commit(p, &cells).unwrap()
+        );
+        wasm_kzg::install(include_bytes!(concat!(env!("OUT_DIR"), "/kzg-wasm.bin")).to_vec())
+            .unwrap();
+        assert!(wasm_kzg::installed());
+    }
     let sizes = [0, 23, 24, 25, 127, 128, 129, 4096];
     for n in sizes {
         let mut cells = vec![Vec::new(); 4096];

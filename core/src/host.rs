@@ -7,10 +7,10 @@ use crate::{
     *,
 };
 use serde::Serialize;
-struct Work(u64);
+struct Work(u64, Option<Profile>);
 impl Work {
-    fn inputs(data: &[&[u8]]) -> Result<Self> {
-        let mut work = Self(256 << 20);
+    fn inputs(profile: Option<Profile>, data: &[&[u8]]) -> Result<Self> {
+        let mut work = Self(256 << 20, profile);
         for v in data {
             work.take(2 * v.len() as u64)?
         }
@@ -21,6 +21,10 @@ impl Work {
         Ok(())
     }
     fn state(&mut self, s: &State) -> Result<()> {
+        require(
+            self.1.is_none_or(|p| p == s.descriptor.vc_profile),
+            "unexpected writer backend",
+        )?;
         if let Some(cid) = &s.payload_cid {
             self.take(3 * cid.bytes().len() as u64)?
         }
@@ -57,42 +61,59 @@ pub fn verify(request: &[u8], response: &[u8]) -> Result<()> {
     query::verify(&q, &r)
 }
 pub fn prepare(data: &[u8]) -> Result<Vec<u8>> {
-    let state = decode(data)?;
-    Work::inputs(&[data])?.state(&state)?;
-    Writer::build(state)?.export().encode()
+    Computer::default().prepare(data)
 }
 pub fn update(base: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-    let mut work = Work::inputs(&[base, data])?;
-    let c: Candidate = decode(base)?;
-    work.candidate(&c)?;
-    let state = decode(data)?;
-    work.state(&state)?;
-    c.import()?.update(state)?.export().encode()
+    Computer::default().update(base, data)
 }
 pub fn validate_batch(data: &[u8]) -> Result<String> {
-    Work::inputs(&[data])?.batch(data)?.validate()
+    Computer::default().validate_batch(data)
 }
 pub fn validate_receipt(data: &[u8], receipt: &[u8]) -> Result<String> {
-    let mut work = Work::inputs(&[data, receipt])?;
-    let receipt: Receipt = decode(receipt)?;
-    Ok(receipt.validate(&work.batch(data)?)?.to_string())
+    Computer::default().validate_receipt(data, receipt)
 }
 #[derive(Default)]
-pub struct Computer(pub Session);
+pub struct Computer(pub Session, Option<Profile>);
 impl Computer {
+    /// Constrain all incoming states and candidates to one Worker backend.
+    pub fn for_profile(profile: Profile) -> Self {
+        Self(Session::default(), Some(profile))
+    }
+    pub fn prepare(&self, data: &[u8]) -> Result<Vec<u8>> {
+        let state = decode(data)?;
+        Work::inputs(self.1, &[data])?.state(&state)?;
+        Writer::build(state)?.export().encode()
+    }
+    pub fn update(&self, base: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+        let mut work = Work::inputs(self.1, &[base, data])?;
+        let c: Candidate = decode(base)?;
+        work.candidate(&c)?;
+        let state = decode(data)?;
+        work.state(&state)?;
+        c.import()?.update(state)?.export().encode()
+    }
+    pub fn validate_batch(&self, data: &[u8]) -> Result<String> {
+        Work::inputs(self.1, &[data])?.batch(data)?.validate()
+    }
+    pub fn validate_receipt(&self, data: &[u8], receipt: &[u8]) -> Result<String> {
+        let mut work = Work::inputs(self.1, &[data, receipt])?;
+        let receipt: Receipt = decode(receipt)?;
+        Ok(receipt.validate(&work.batch(data)?)?.to_string())
+    }
+
     pub fn create(&mut self, data: &[u8]) -> Result<Vec<u8>> {
         let state = decode(data)?;
-        Work::inputs(&[data])?.state(&state)?;
+        Work::inputs(self.1, &[data])?.state(&state)?;
         encode(&self.0.retain(Writer::build(state)?)?)
     }
     pub fn import(&mut self, data: &[u8]) -> Result<Vec<u8>> {
         let c: Candidate = decode(data)?;
-        Work::inputs(&[data])?.candidate(&c)?;
+        Work::inputs(self.1, &[data])?.candidate(&c)?;
         encode(&self.0.retain(c.import()?)?)
     }
     pub fn apply(&mut self, handle: &str, data: &[u8]) -> Result<Vec<u8>> {
         let delta: Delta = decode(data)?;
-        let mut work = Work::inputs(&[data])?;
+        let mut work = Work::inputs(self.1, &[data])?;
         for c in &delta.changes {
             work.take(128 + 3 * c.label.len() as u64)?;
             for v in c.before.iter().chain(c.after.iter()) {

@@ -6,14 +6,33 @@ use ark_ff::AdditiveGroup;
 pub(crate) const MIN_TERMS: usize = 24;
 
 const STRIDE: usize = EXTRA * 96;
-static TABLE: &[u8; 4096 * STRIDE] = include_bytes!(concat!(env!("OUT_DIR"), "/kzg-wasm.bin"));
+// One immutable table per WASM instance. Retained writers consult it on
+// each operation, so installing a table never invalidates their handles.
+static TABLE: OnceLock<Vec<u8>> = OnceLock::new();
+pub const TABLE_BYTES: usize = 4096 * STRIDE;
+pub const TABLE_SHA256: &str = env!("MALT_KZG_SHA256");
 
-fn shifted(index: usize, column: usize) -> G1Affine {
+pub fn installed() -> bool {
+    TABLE.get().is_some()
+}
+
+pub fn install(bytes: Vec<u8>) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    require(!installed(), "KZG table already installed")?;
+    require(bytes.len() == TABLE_BYTES, "incorrect KZG table length")?;
+    require(
+        hex::encode(Sha256::digest(&bytes)) == TABLE_SHA256,
+        "incorrect KZG table digest",
+    )?;
+    TABLE.set(bytes).map_err(|_| "KZG table already installed")
+}
+
+fn shifted(table: &[u8], index: usize, column: usize) -> G1Affine {
     let at = index * STRIDE + (column - 1) * 96;
     let field = |offset: usize| {
         Fq::new_unchecked(ark_ff::BigInt(std::array::from_fn(|i| {
             let start = at + offset + i * 8;
-            u64::from_le_bytes(TABLE[start..start + 8].try_into().unwrap())
+            u64::from_le_bytes(table[start..start + 8].try_into().unwrap())
         })))
     };
     G1Affine::new_unchecked(field(0), field(48))
@@ -36,6 +55,7 @@ fn window_sum<const WIDTH: usize>(
     values: &[Fr],
 ) -> G1Projective {
     const { assert!(BITS.is_multiple_of(WIDTH)) };
+    let table = TABLE.get().expect("installed KZG table");
     let radix = 1usize << WIDTH;
     let mut buckets = vec![G1Projective::zero(); BITS / WIDTH * (radix / 2)];
     for (&index, value) in indices.iter().zip(values) {
@@ -51,7 +71,7 @@ fn window_sum<const WIDTH: usize>(
             let point = if column == 0 {
                 base[index]
             } else {
-                shifted(index, column)
+                shifted(table, index, column)
             };
             for group in buckets.chunks_exact_mut(radix / 2) {
                 let digit = (buffer as usize & (radix - 1)) + carry;
