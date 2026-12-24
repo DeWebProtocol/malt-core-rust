@@ -24,13 +24,16 @@ pub(crate) fn map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync + Send) -> Ve
 }
 
 pub(crate) fn enabled() -> bool {
+    workers() > 1
+}
+pub(crate) fn workers() -> usize {
     #[cfg(not(target_family = "wasm"))]
     {
-        rayon::current_num_threads() > 1
+        rayon::current_num_threads()
     }
     #[cfg(target_family = "wasm")]
     {
-        false
+        1
     }
 }
 

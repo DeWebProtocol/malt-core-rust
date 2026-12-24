@@ -1,6 +1,6 @@
 //! Use the workspace's pinned BLST implementation with the same setup,
 //! field elements and canonical wire encoding as the portable backend.
-use super::{check, domain, require, verifier_key, Fr, OnceLock, Result};
+use super::{domain, require, verifier_key, Fr, OnceLock, Result};
 use ::kzg::{Fr as _, G1Affine as _, G1Mul, G2Mul, G1, G2};
 use ark_ff::PrimeField;
 pub(super) use blst::blst_p1_affine as G1Affine;
@@ -12,16 +12,10 @@ use rust_kzg_blst::{
     types::{fr::FsFr, g1::FsG1, g2::FsG2},
 };
 
-pub(super) fn points(bytes: &[u8], digest: &str) -> Result<Vec<G1Affine>> {
-    check(bytes, digest)?;
-    bytes
-        .chunks_exact(96)
-        .map(|p| {
-            FsG1Affine::from_bytes_uncompressed(p.try_into().unwrap())
-                .map(|p| p.0)
-                .map_err(|_| "invalid KZG setup point")
-        })
-        .collect()
+pub(super) fn point(bytes: &[u8; 96]) -> Result<G1Affine> {
+    FsG1Affine::from_bytes_uncompressed(*bytes)
+        .map(|p| p.0)
+        .map_err(|_| "invalid KZG setup point")
 }
 
 pub(super) fn msm(b: &[G1Affine], s: &[Fr]) -> Result<Vec<u8>> {
@@ -98,27 +92,27 @@ pub(super) mod precomputed {
 
     const BITS: usize = 9;
     const DIGITS: usize = (Fr::MODULUS_BIT_SIZE as usize).div_ceil(BITS);
-    type Row = [G1Affine; DIGITS];
-
-    static ROWS: [OnceLock<Box<Row>>; 4096] = [const { OnceLock::new() }; 4096];
     pub(crate) const MIN_TERMS: usize = 24;
+    const STRIDE: usize = (DIGITS - 1) * 96;
+    static SHIFTED: &[u8; 4096 * STRIDE] = include_bytes!(concat!(env!("OUT_DIR"), "/kzg.bin"));
 
-    // Row j stores 2^(BITS*k) times the pinned Lagrange basis point j.
-    // Derive rows lazily, independently of the vector or opening position.
-    fn row(index: usize, base: G1Affine) -> &'static Row {
-        ROWS[index].get_or_init(|| {
-            let mut point = FsG1Affine(base).to_proj();
-            let mut points = [point; DIGITS];
-            for next in &mut points[1..] {
-                for _ in 0..BITS {
-                    point.dbl_assign();
-                }
-                *next = point;
+    // Row zero is the checked base. Read the remaining public multiples
+    // directly into worker scratch, without a second resident table.
+    fn row(index: usize, base: G1Affine) -> [G1Affine; DIGITS] {
+        let mut out = [base; DIGITS];
+        let bytes = &SHIFTED[index * STRIDE..][..STRIDE];
+        for (point, chunk) in out[1..].iter_mut().zip(bytes.chunks_exact(96)) {
+            for (limb, raw) in point
+                .x
+                .l
+                .iter_mut()
+                .chain(&mut point.y.l)
+                .zip(chunk.chunks_exact(8))
+            {
+                *limb = u64::from_le_bytes(raw.try_into().unwrap());
             }
-            let mut affine = [FsG1Affine::default(); DIGITS];
-            FsG1Affine::into_affines_loc(&mut affine, &points);
-            Box::new(affine.map(|v| v.0))
-        })
+        }
+        out
     }
 
     fn append_digits(bytes: &mut Vec<u8>, value: Fr) {
@@ -168,10 +162,10 @@ pub(super) mod precomputed {
             for (offset, &index) in indices.iter().enumerate() {
                 let start = offset * DIGITS;
                 if start >= points.len() {
-                    points.extend_from_slice(row(index, base[index]));
+                    points.extend_from_slice(&row(index, base[index]));
                 } else if points[start] != base[index] {
                     // The first point uniquely determines the entire row.
-                    points[start..start + DIGITS].copy_from_slice(row(index, base[index]));
+                    points[start..start + DIGITS].copy_from_slice(&row(index, base[index]));
                 }
             }
             points.resize(capacity, points[0]);
@@ -204,17 +198,8 @@ pub(super) mod precomputed {
             .unwrap_or_else(FsG1::zero)
     }
 
-    // Never build a table just for a commit. A writer with no prior proofs
-    // keeps its normal first-build cost and memory footprint.
-    pub(crate) fn warm_commit(
-        base: &[G1Affine],
-        indices: &[usize],
-        values: &[Fr],
-    ) -> Option<Vec<u8>> {
-        if indices.len() < MIN_TERMS || !indices.iter().all(|&i| ROWS[i].get().is_some()) {
-            return None;
-        }
-        Some(sum(base, indices, values, 1).to_bytes().to_vec())
+    pub(crate) fn commit(base: &[G1Affine], indices: &[usize], values: &[Fr]) -> Vec<u8> {
+        sum(base, indices, values, 1).to_bytes().to_vec()
     }
 
     pub(crate) fn opening(

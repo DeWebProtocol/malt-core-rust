@@ -104,8 +104,8 @@ routing, shape, presence and target checks.
 The [native and WASM bindings](bindings/README.md) expose the same byte
 operations to C, Go and JavaScript callers. Use an isolated context per
 session. The [optional CUDA crate](accelerators/cuda/README.md) requires
-separate hardware qualification. Enable `ipa-precompute` on `malt-core`
-or `malt-host` to try lazy fixed-base tables for sparse IPA commitments.
+separate hardware qualification. On WebAssembly, enable `ipa-precompute`
+to try lazy fixed-base tables for sparse IPA commitments.
 
 ### CPU settings
 
@@ -120,10 +120,10 @@ The default `native-kzg` feature uses BLST on native targets. Use
 KZG implementation used on WebAssembly. Both paths use the same parameters
 and proof encoding.
 
-Native builds also enable `prover-precompute` by default. Repeated proofs
-reuse tables of public parameters. The first proof pays the initialization
-cost, and the tables stay in memory. For short-lived or memory-constrained
-Rust clients, set `default-features = false, features = ["native-kzg"]`
+Native builds enable `prover-precompute` by default. Cargo generates
+read-only public tables at build time so the first proof can use them
+immediately. They add 8 MiB for IPA and 10.5 MiB for native KZG to a
+binary linking both backends. For a smaller Rust binary, set `default-features = false, features = ["native-kzg"]`
 on the `malt-core` dependency to retain BLST without the prover tables.
 WebAssembly skips these tables. See [migration notes](docs/migration.md)
 for memory bounds and feature interactions.

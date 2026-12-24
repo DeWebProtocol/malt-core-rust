@@ -1,22 +1,17 @@
-use super::{check, domain, require, verifier_key, Fr, OnceLock, Result};
+use super::{domain, require, verifier_key, Fr, OnceLock, Result};
 pub(super) use ark_bls12_381::G1Affine;
 use ark_bls12_381::{Bls12_381, Fq, G1Projective, G2Affine};
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, VariableBaseMSM};
 use ark_ff::{PrimeField, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-pub(super) fn points(bytes: &[u8], digest: &str) -> Result<Vec<G1Affine>> {
-    check(bytes, digest)?;
+pub(super) fn point(bytes: &[u8; 96]) -> Result<G1Affine> {
     // The pinned assets are validated uncompressed big-endian coordinates.
-    Ok(bytes
-        .chunks_exact(96)
-        .map(|p| {
-            G1Affine::new_unchecked(
-                Fq::from_be_bytes_mod_order(&p[..48]),
-                Fq::from_be_bytes_mod_order(&p[48..]),
-            )
-        })
-        .collect())
+    Ok(G1Affine::new_unchecked(
+        Fq::from_be_bytes_mod_order(&bytes[..48]),
+        Fq::from_be_bytes_mod_order(&bytes[48..]),
+    ))
 }
+
 pub(super) fn msm(b: &[G1Affine], s: &[Fr]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     G1Projective::msm(b, s)

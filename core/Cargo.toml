@@ -6,7 +6,7 @@ publish.workspace = true
 
 [features]
 default = ["native-kzg", "prover-precompute"]
-prover-precompute = []
+prover-precompute = ["dep:ark-ec", "dep:ark-ff", "dep:ark-ed-on-bls12-381-bandersnatch", "dep:sha2"]
 native-kzg = ["dep:blst", "dep:kzg", "dep:rust-kzg-blst"]
 ipa-precompute = []
 native-asm = ["ark-ff/asm"]
@@ -36,3 +36,11 @@ rayon = "1.12"
 kzg = { workspace = true, optional = true }
 rust-kzg-blst = { workspace = true, optional = true }
 blst = { version = "=0.3.16", features = ["no-threads"], optional = true }
+
+[build-dependencies]
+ark-ec = { workspace = true, optional = true }
+ark-ff = { workspace = true, optional = true }
+ark-ed-on-bls12-381-bandersnatch = { version = "=0.5.0", optional = true }
+sha2 = { workspace = true, optional = true }
+kzg = { workspace = true, optional = true }
+rust-kzg-blst = { workspace = true, optional = true }

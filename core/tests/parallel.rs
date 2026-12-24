@@ -244,3 +244,41 @@ fn shared_checks_require_the_same_slot_cell_and_proof() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn batch_windows_preserve_order_and_caller_local_lookups() -> Result<()> {
+    for p in [Profile::Kzg4096, Profile::Ipa256] {
+        let mut state = State::new(Descriptor::list(p));
+        let last = p.slots() as u64 + 7;
+        for i in [0, 2, last] {
+            state.insert(i.to_be_bytes(), Cid::raw(&i.to_be_bytes()));
+        }
+        let mut store = Store {
+            owner: Rc::new(thread::current().id()),
+            writes: vec![],
+            nodes: Nodes::default(),
+        };
+        let root = state.build(&mut store)?;
+        let keys = [0, 2, 1, last, u64::MAX].map(u64::to_be_bytes);
+        let singles = keys
+            .iter()
+            .map(|label| query::prove(&root, label, &store))
+            .collect::<Result<Vec<_>>>()?;
+        let labels: Vec<_> = (0..69).map(|i| keys[i % keys.len()]).collect();
+        let batch = query::prove_many(&root, &labels, &store)?;
+        for (j, item) in batch.iter().enumerate() {
+            assert_eq!(item, &singles[j % keys.len()]);
+        }
+        query::verify_many(&root, &labels, &batch)?;
+        let q = query::Request::range(&root, 0, Some(33));
+        let answer = query::execute(&q, &store)?;
+        let segments = &answer.range.as_ref().unwrap().segments;
+        assert_eq!(segments.len(), 33);
+        assert_eq!(
+            segments[32],
+            query::prove(&root, &32u64.to_be_bytes(), &store)?
+        );
+        query::verify(&q, &answer)?;
+    }
+    Ok(())
+}

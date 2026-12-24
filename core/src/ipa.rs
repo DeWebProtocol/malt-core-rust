@@ -1,8 +1,8 @@
 //! IPA256 compatible with the Go Core fork of go-ipa (see LICENSE-goipa).
 use crate::{parallel, require, Profile, Result};
-use ark_ec::{twisted_edwards::TECurveConfig, CurveGroup, VariableBaseMSM};
+use ark_ec::{CurveGroup, VariableBaseMSM};
 use ark_ed_on_bls12_381_bandersnatch::{
-    EdwardsAffine as Point, EdwardsConfig as Config, EdwardsProjective as Group, Fq, Fr,
+    EdwardsAffine as Point, EdwardsProjective as Group, Fq, Fr,
 };
 use ark_ff::{batch_inversion, BigInteger, Field, MontFp, PrimeField, Zero};
 use sha2::{Digest, Sha256};
@@ -20,14 +20,8 @@ fn encode(p: Point) -> Vec<u8> {
         .into_bigint()
         .to_bytes_be()
 }
-fn from_x(x: Fq) -> Option<Point> {
-    let num = Fq::ONE - Config::COEFF_A * x.square();
-    if !num.legendre().is_qr() {
-        return None;
-    }
-    let y = (num * (Fq::ONE - Config::COEFF_D * x.square()).inverse()?).sqrt()?;
-    Some(Point::new_unchecked(x, y.max(-y)))
-}
+mod parameters;
+use parameters::from_x;
 fn decode(raw: &[u8]) -> Result<Point> {
     require(raw.len() == 32, "invalid IPA point size")?;
     let x = Fq::from_be_bytes_mod_order(raw);
@@ -40,16 +34,10 @@ fn decode(raw: &[u8]) -> Result<Point> {
 fn bases() -> Result<&'static [Point]> {
     static SRS: OnceLock<Result<Vec<Point>>> = OnceLock::new();
     SRS.get_or_init(|| {
-        let points: Vec<_> = (0..u64::MAX)
-            .filter_map(|i| {
-                let h = Sha256::new()
-                    .chain_update(b"eth_verkle_oct_2021")
-                    .chain_update(i.to_be_bytes())
-                    .finalize();
-                from_x(Fq::from_be_bytes_mod_order(&h))
-            })
-            .take(256)
-            .collect();
+        #[cfg(all(feature = "prover-precompute", not(target_family = "wasm")))]
+        let points: Vec<_> = (0..256).map(|i| precomputed::point(i, 0, 1)).collect();
+        #[cfg(any(not(feature = "prover-precompute"), target_family = "wasm"))]
+        let points = parameters::generate();
         let mut digest = Sha256::new().chain_update(b"malt.ipa-parameters/v1\0");
         for p in points.iter().chain([&q()]) {
             digest.update(encode(*p))
@@ -88,11 +76,10 @@ fn msm(g: &[Point], a: &[Fr]) -> Group {
 fn dot(a: &[Fr], b: &[Fr]) -> Fr {
     a.iter().zip(b).map(|(x, y)| *x * y).sum()
 }
-// These tables contain only multiples of the checked public parameters.
-// A sparse writer and the native prover share the same table for a slot.
-#[cfg(any(
+// Portable, opt-in sparse commitments without an embedded prover table.
+#[cfg(all(
     feature = "ipa-precompute",
-    all(feature = "prover-precompute", not(target_family = "wasm"))
+    any(not(feature = "prover-precompute"), target_family = "wasm")
 ))]
 fn fixed_table(
     bases: &[Point],
@@ -158,6 +145,18 @@ pub(crate) fn update(root: &[u8], changes: &[(usize, &[u8], &[u8])]) -> Result<V
     ))
 }
 
+#[cfg(all(feature = "prover-precompute", not(target_family = "wasm")))]
+pub(crate) fn commit<'a>(cells: impl Iterator<Item = &'a Vec<u8>> + Clone) -> Result<Vec<u8>> {
+    bases()?;
+    let terms: Vec<_> = cells
+        .enumerate()
+        .filter(|(_, c)| !c.is_empty())
+        .map(|(i, c)| (i, scalar(c)))
+        .collect();
+    Ok(encode(precomputed::sum(&terms).into_affine()))
+}
+
+#[cfg(any(not(feature = "prover-precompute"), target_family = "wasm"))]
 pub(crate) fn commit<'a>(cells: impl Iterator<Item = &'a Vec<u8>> + Clone) -> Result<Vec<u8>> {
     let bases = bases()?;
     // Lazy fixed-base tables are opt-in for repeated sparse writer workloads.
@@ -263,58 +262,17 @@ impl Side {
     }
 }
 
-// Evaluate a common scalar against a range of public bases. Each digit
-// selects the corresponding multiple in arkworks' fixed-base table.
 #[cfg(all(feature = "prover-precompute", not(target_family = "wasm")))]
-mod precomputed {
-    use super::*;
-    fn digits(s: Fr) -> Vec<usize> {
-        let width = ark_ec::scalar_mul::BatchMulPreprocessing::<Group>::compute_window_size(1);
-        s.into_bigint()
-            .to_bits_le()
-            .chunks(width)
-            .map(|bits| {
-                bits.iter()
-                    .rev()
-                    .fold(0, |acc, &b| 2 * acc + usize::from(b))
-            })
-            .collect()
-    }
-    fn mul(bases: &[Point], i: usize, digits: &[usize]) -> Group {
-        let mut result = Group::zero();
-        for (row, &digit) in fixed_table(bases, i).table.iter().zip(digits) {
-            if digit != 0 {
-                result += row[digit];
-            }
-        }
-        result
-    }
+mod precomputed;
 
-    pub(super) fn fold(bases: &[Point], left: &[Point], inv: Fr, first: Fr) -> Vec<Group> {
-        let d = digits(inv);
-        match left.len() {
-            128 => parallel::map(128, |i| left[i] + mul(bases, i + 128, &d)),
-            64 => {
-                // The right half after the first fold is G[i+64] +
-                // first * G[i+192]. Reuse both original fixed bases.
-                let product = digits(first * inv);
-                parallel::map(64, |i| {
-                    left[i] + mul(bases, i + 64, &d) + mul(bases, i + 192, &product)
-                })
-            }
-            _ => unreachable!(),
-        }
-    }
-}
-
-fn fold_basis(g: &[Point], inv: Fr, first: Fr, original: &[Point]) -> Vec<Point> {
+fn fold_basis(g: &[Point], inv: Fr, first: Fr) -> Vec<Point> {
     let (gl, gr) = g.split_at(g.len() / 2);
     #[cfg(all(feature = "prover-precompute", not(target_family = "wasm")))]
     if gl.len() >= 64 {
-        return Group::normalize_batch(&precomputed::fold(original, gl, inv, first));
+        return Group::normalize_batch(&precomputed::fold(gl, inv, first));
     }
     #[cfg(not(all(feature = "prover-precompute", not(target_family = "wasm"))))]
-    let _ = (first, original);
+    let _ = first;
     let ctx = ark_ec::scalar_mul::wnaf::WnafContext::new(4);
     let folded = parallel::map(gl.len(), |i| ctx.mul(Group::from(gr[i]), &inv) + gl[i]);
     Group::normalize_batch(&folded)
@@ -334,16 +292,33 @@ fn prove_ipa(mut tr: Transcript, c: Point, t: Fr, mut a: Vec<Fr>) -> Result<Vec<
         let (al, ar) = a.split_at(n);
         let (bl, br) = b.split_at(n);
         let (gl, gr) = g.split_at(n);
+        let evaluate = |side: &mut Side, g: &[Point], a: &[Fr], v: Fr, _offset: usize| {
+            #[cfg(all(feature = "prover-precompute", not(target_family = "wasm")))]
+            if n == 128 {
+                let terms: Vec<_> = a
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.is_zero())
+                    .map(|(i, s)| (i + _offset, *s))
+                    .collect();
+                let mut total = precomputed::sum(&terms);
+                if !v.is_zero() {
+                    total += q * v;
+                }
+                return encode(total.into_affine());
+            }
+            side.evaluate(g, a, q, v)
+        };
         let (l, r) = parallel::join(
-            || lhs.evaluate(gl, ar, q, dot(ar, bl)),
-            || rhs.evaluate(gr, al, q, dot(al, br)),
+            || evaluate(&mut lhs, gl, ar, dot(ar, bl), 0),
+            || evaluate(&mut rhs, gr, al, dot(al, br), n),
         );
         let (x, inv) = tr.round(&l, &r)?;
         left.extend(l);
         right.extend(r);
         // The final round emits only the folded scalar.
         if n > 1 {
-            g = std::borrow::Cow::Owned(fold_basis(&g, inv, first, original));
+            g = std::borrow::Cow::Owned(fold_basis(&g, inv, first));
             if n == 128 {
                 first = inv;
             }
@@ -503,7 +478,7 @@ fn fixed_folds_match_direct_banderwagon_encoding() -> Result<()> {
         let mut direct = original.to_vec();
         let mut fast = direct.clone();
         for inv in [first, scalar(b"second"), -Fr::ONE] {
-            fast = fold_basis(&fast, inv, first, original);
+            fast = fold_basis(&fast, inv, first);
             let (left, right) = direct.split_at(direct.len() / 2);
             direct = left
                 .iter()
@@ -532,9 +507,9 @@ fn tiny_sides_match_variable_base_msm() -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(
+#[cfg(all(
     feature = "ipa-precompute",
-    all(feature = "prover-precompute", not(target_family = "wasm"))
+    any(not(feature = "prover-precompute"), target_family = "wasm")
 ))]
 #[test]
 fn normalized_rows_match_arkworks() -> Result<()> {

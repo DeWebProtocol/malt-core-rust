@@ -12,7 +12,7 @@ use ark_ff::{batch_inversion, Field, PrimeField, Zero};
 )]
 mod backend;
 pub(crate) use backend::verify;
-use backend::{msm, points, G1Affine};
+use backend::{msm, point, G1Affine};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
@@ -60,10 +60,12 @@ fn bases() -> Result<&'static [G1Affine]> {
     static BASES: OnceLock<Result<Vec<G1Affine>>> = OnceLock::new();
     BASES
         .get_or_init(|| {
-            points(
-                include_bytes!("../parameters/trusted_setup_writer.bin"),
+            let bytes = include_bytes!("../parameters/trusted_setup_writer.bin");
+            check(
+                bytes,
                 "f39d3cb84a0b8e5dbba3601ad506e5a6fc89db22b361b59b10207768a82ba623",
-            )
+            )?;
+            bytes.as_chunks::<96>().0.iter().map(point).collect()
         })
         .as_deref()
         .map_err(|e| *e)
@@ -89,8 +91,8 @@ pub(crate) fn commit<'a>(cells: impl Iterator<Item = &'a Vec<u8>> + Clone) -> Re
         feature = "prover-precompute",
         not(target_family = "wasm")
     ))]
-    if let Some(commitment) = backend::precomputed::warm_commit(base, &indices, &s) {
-        return Ok(commitment);
+    if indices.len() >= backend::precomputed::MIN_TERMS {
+        return Ok(backend::precomputed::commit(base, &indices, &s));
     }
     let b: Vec<_> = indices.into_iter().map(|i| base[i]).collect();
     msm(&b, &s)
@@ -117,16 +119,18 @@ impl Vector {
     }
 }
 pub(crate) fn open(vector: &Vector, i: usize, _concurrent: usize) -> Result<Vec<u8>> {
-    static UNITS: OnceLock<Result<Vec<G1Affine>>> = OnceLock::new();
-    let units = UNITS
-        .get_or_init(|| {
-            points(
-                include_bytes!("../../tests/setup/trusted_setup_openings.bin"),
-                "cf2ea2b1c529c63c637047e33d0a792260ecaf8c5ef321b58f53682c14fe6c38",
-            )
-        })
-        .as_ref()
-        .map_err(|e| *e)?;
+    // Validate the entire pinned file once, then decode only the unit
+    // openings actually requested. A single read often touches just one.
+    static CHECKED: OnceLock<Result<()>> = OnceLock::new();
+    static UNITS: [OnceLock<Result<G1Affine>>; 4096] = [const { OnceLock::new() }; 4096];
+    let bytes = include_bytes!("../../tests/setup/trusted_setup_openings.bin");
+    (*CHECKED.get_or_init(|| {
+        check(
+            bytes,
+            "cf2ea2b1c529c63c637047e33d0a792260ecaf8c5ef321b58f53682c14fe6c38",
+        )
+    }))?;
+    let unit = (*UNITS[i].get_or_init(|| point(&bytes.as_chunks::<96>().0[i])))?;
     let base = bases()?;
     let z = domain();
     // Keep the occupied slots in a stable order for all openings of
@@ -155,17 +159,10 @@ pub(crate) fn open(vector: &Vector, i: usize, _concurrent: usize) -> Result<Vec<
         not(target_family = "wasm")
     ))]
     if indices.len() >= backend::precomputed::MIN_TERMS {
-        return backend::precomputed::opening(
-            base,
-            &indices,
-            &coeff,
-            units[i],
-            values[i],
-            _concurrent,
-        );
+        return backend::precomputed::opening(base, &indices, &coeff, unit, values[i], _concurrent);
     }
     let mut b: Vec<_> = indices.iter().map(|&j| base[j]).collect();
-    b.push(units[i]);
+    b.push(unit);
     coeff.push(values[i]);
     msm(&b, &coeff)
 }
@@ -202,8 +199,8 @@ fn shifted_basis_matches_full_width_msm() -> Result<()> {
         let y = -Fr::ONE;
         let proof = backend::precomputed::opening(base, &indices, &values, unit, y, 1)?;
         assert_eq!(
-            backend::precomputed::warm_commit(base, &indices, &values),
-            Some(msm(&points, &values)?)
+            backend::precomputed::commit(base, &indices, &values),
+            msm(&points, &values)?
         );
         assert_eq!(
             proof,

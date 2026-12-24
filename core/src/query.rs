@@ -238,19 +238,30 @@ pub(crate) fn list_context(d: Descriptor, metadata: &[u8]) -> Result<(u64, usize
     }
 }
 
+type Slot = (NodeRef, usize);
+struct Job {
+    slot: Slot,
+    depth: usize,
+    metadata: bool,
+}
+impl Job {
+    fn assign(self, binding: &mut Binding, bytes: Vec<u8>) {
+        let node = &mut binding.proof.nodes[self.depth];
+        if self.metadata {
+            node.metadata_proof = bytes;
+        } else {
+            node.proof = bytes;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Work {
     bytes: usize,
     prepared: HashMap<NodeRef, commitment::Prepared>,
-    proofs: Option<HashMap<(NodeRef, usize), Vec<u8>>>,
+    proofs: HashMap<Slot, Vec<u8>>,
 }
 impl Work {
-    fn shared() -> Self {
-        Self {
-            proofs: Some(HashMap::new()),
-            ..Self::default()
-        }
-    }
     fn load(&mut self, src: &dyn Lookup, r: &NodeRef) -> Result<Arc<commitment::Cells>> {
         if let Some(prepared) = self.prepared.get(r) {
             return Ok(prepared.cells.clone());
@@ -263,7 +274,7 @@ impl Work {
             .insert(r.clone(), r.profile.prepare(&r.commitment, cells.clone())?);
         Ok(cells)
     }
-    fn prove(&mut self, root: &Cid, label: &[u8], src: &dyn Lookup) -> Result<Binding> {
+    fn plan(&mut self, root: &Cid, label: &[u8], src: &dyn Lookup) -> Result<(Binding, Vec<Job>)> {
         let (d, mut r) = root.checked()?;
         let key = d.coordinate(label)?;
         let p = d.vc_profile;
@@ -282,7 +293,11 @@ impl Work {
             if depth == 0 && d.layout == Layout::List {
                 o.metadata = cells[0].clone();
                 (count, h) = list_context(d, &o.metadata)?;
-                jobs.push(((r.clone(), 0), depth, true));
+                jobs.push(Job {
+                    slot: (r.clone(), 0),
+                    depth,
+                    metadata: true,
+                });
                 if matches!(key,Coordinate::Index(i) if i>=count) {
                     proof.nodes.push(o);
                     break None;
@@ -291,7 +306,11 @@ impl Work {
             let i = slot(key, p, depth, h)?;
             let c = &cells[i];
             o.cell = c.clone();
-            jobs.push(((r.clone(), i), depth, false));
+            jobs.push(Job {
+                slot: (r.clone(), i),
+                depth,
+                metadata: false,
+            });
             proof.nodes.push(o);
             if c.first() == Some(&2) {
                 r = r.child(c)?;
@@ -299,47 +318,75 @@ impl Work {
             }
             break terminal(d, label, key, depth, h, count, c)?;
         };
-        // Resolve cache hits before scheduling work. For a shared path
-        // this often leaves only a single new leaf to open.
-        let mut assign = |depth: usize, meta: bool, bytes: Vec<u8>| {
-            let node = &mut proof.nodes[depth];
-            if meta {
-                node.metadata_proof = bytes;
-            } else {
-                node.proof = bytes;
-            }
-        };
-        if let Some(cache) = &self.proofs {
-            jobs.retain(|(key, depth, meta)| {
-                if let Some(hit) = cache.get(key) {
-                    assign(*depth, *meta, hit.clone());
-                    false
-                } else {
-                    true
+        Ok((
+            Binding {
+                present: target.is_some(),
+                target,
+                proof,
+            },
+            jobs,
+        ))
+    }
+
+    // Route bounded groups on the caller thread, including every lookup.
+    // Only immutable prepared vectors enter Rayon. Charge each occurrence
+    // before scheduling, including duplicates and cached metadata.
+    fn batch(
+        &mut self,
+        root: &Cid,
+        labels: impl Iterator<Item = impl AsRef<[u8]>>,
+        src: &dyn Lookup,
+        budget: &mut Budget,
+    ) -> Result<Vec<Binding>> {
+        let mut labels = labels.peekable();
+        let mut bindings = Vec::new();
+        while labels.peek().is_some() {
+            let mut pending = Vec::new();
+            let mut unique = Vec::new();
+
+            for label in labels.by_ref().take(32) {
+                let (binding, jobs) = self.plan(root, label.as_ref(), src)?;
+                budget.charge(&binding)?;
+                for job in jobs {
+                    budget.reserve(0, job.slot.0.profile.proof_size())?;
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        self.proofs.entry(job.slot.clone())
+                    {
+                        e.insert(Vec::new());
+                        unique.push(job.slot.clone());
+                    }
+                    pending.push((bindings.len(), job));
                 }
-            });
-        }
-        let paired = jobs.len() >= 2 && jobs[0].2 && jobs[1].1 == 0;
-        let openings = parallel::map(jobs.len(), |j| {
-            let key = &jobs[j].0;
-            self.prepared[&key.0].open_concurrent(key.1, if paired && j < 2 { 2 } else { 1 })
-        });
-        for ((key, depth, metadata), opening) in jobs.into_iter().zip(openings) {
-            let bytes = opening?;
-            if let Some(cache) = &mut self.proofs {
-                cache.insert(key, bytes.clone());
+                bindings.push(binding);
             }
-            assign(depth, metadata, bytes);
+            let concurrent = parallel::workers().min(unique.len());
+            let opened = parallel::map(unique.len(), |j| {
+                let (node, i) = &unique[j];
+                self.prepared[node].open_concurrent(*i, concurrent)
+            });
+            for (slot, proof) in unique.into_iter().zip(opened) {
+                self.proofs.insert(slot, proof?);
+            }
+            for (at, job) in pending {
+                let bytes = self.proofs[&job.slot].clone();
+                job.assign(&mut bindings[at], bytes);
+            }
         }
-        Ok(Binding {
-            present: target.is_some(),
-            target,
-            proof,
-        })
+        Ok(bindings)
     }
 }
 pub fn prove(root: &Cid, label: &[u8], src: &dyn Lookup) -> Result<Binding> {
-    Work::default().prove(root, label, src)
+    let mut work = Work::default();
+    let (mut binding, jobs) = work.plan(root, label, src)?;
+    let paired = jobs.len() >= 2 && jobs[0].metadata && jobs[1].depth == 0;
+    let opened = parallel::map(jobs.len(), |j| {
+        let (node, i) = &jobs[j].slot;
+        work.prepared[node].open_concurrent(*i, if paired && j < 2 { 2 } else { 1 })
+    });
+    for (job, bytes) in jobs.into_iter().zip(opened) {
+        job.assign(&mut binding, bytes?);
+    }
+    Ok(binding)
 }
 
 /// Prove an ordered batch of labels against one root and storage snapshot.
@@ -357,16 +404,7 @@ pub fn prove_many(
         !labels.is_empty() && labels.len() <= MAX_RANGE as usize,
         "invalid binding count",
     )?;
-    let mut work = Work::shared();
-    let mut budget = Budget::default();
-    labels
-        .iter()
-        .map(|label| {
-            let binding = work.prove(root, label.as_ref(), src)?;
-            budget.charge(&binding)?;
-            Ok(binding)
-        })
-        .collect()
+    Work::default().batch(root, labels.iter(), src, &mut Budget::default())
 }
 
 /// Verify the ordered output of prove_many. Every label is routed and
@@ -536,16 +574,23 @@ pub fn execute_with_roots<'a>(
             "range requires List",
         )?;
         let src = lookup(&current)?;
-        let mut work = Work::shared();
-        let b = work.prove(&current, &u64::MAX.to_be_bytes(), src)?;
-        budget.charge(&b)?;
+        let mut work = Work::default();
+        let b = work
+            .batch(
+                &current,
+                std::iter::once(u64::MAX.to_be_bytes()),
+                src,
+                &mut budget,
+            )?
+            .pop()
+            .ok_or("missing List metadata")?;
         let meta = b.metadata()?;
-        let mut segments = vec![];
-        for i in q.bounds(meta.count)? {
-            let item = work.prove(&current, &i.to_be_bytes(), src)?;
-            budget.charge(&item)?;
-            segments.push(item)
-        }
+        let segments = work.batch(
+            &current,
+            q.bounds(meta.count)?.map(u64::to_be_bytes),
+            src,
+            &mut budget,
+        )?;
         out.range = Some(RangeResult {
             metadata: meta,
             metadata_evidence: b,

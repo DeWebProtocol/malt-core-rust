@@ -44,34 +44,28 @@ BLST's internal pool for other users of that version in the same build.
 Disable `native-kzg` with `--no-default-features -p malt-core` to run the
 arkworks KZG backend on a native target. Native IPA still uses Rayon.
 
-The default `prover-precompute` feature applies only to native builds.
-It retains multiples of the pinned public bases for the process lifetime.
-It stores no caller cells, query results or witnesses. The tables add
-initialization latency on first use. Their memory is separate from the
-per-tree materialization budget.
+The default `prover-precompute` feature embeds read-only public tables
+on native targets. Cargo generates them under `OUT_DIR` from the same
+pinned parameters and libraries used at runtime. Entries contain explicit
+little-endian Montgomery limbs, independent of native struct padding.
+The tables increase build time and binary size. They contain no caller
+data and are separate from the per-tree materialization budget.
 
-* With `native-kzg`, the prover uses shifted bases for openings with at
-  least 24 Lagrange terms, including the diagonal term. Each of the 4,096
-  slots initializes independently. At most 4,096 × 29 × 96 bytes (10.875
-  MiB) of affine points are retained. The unit opening is evaluated
-  separately. Smaller openings use full-width scalars. A commitment
-  reuses the shifted bases only if every required row is already present
-  and there are at least 24 terms. Committing never initializes a row.
-  Concurrent metadata and data openings for the same List root use
-  larger work chunks when the pool divides evenly between them.
-  Each worker may retain a contiguous scratch buffer of public points
-  for up to 1,024 rows (about 2.72 MiB). Larger buffers and coefficient
-  bytes are temporary. Prepared vectors track occupied slots once.
-  Independently of prover tables, native BLST verification lazily stores
-  up to 4,096 public slot factors derived from the checked verifier key.
-* IPA reuses arkworks tables for the first two basis folds. A prover
-  touches 192 of the 256 bases, retaining about 8 MiB of affine points.
-  Each table is normalized in one batch. Empty, singleton and two-term
-  sums bypass the general MSM scheduler. Verification groups the decoded
-  round terms into a single MSM after deriving the transcript challenges.
-  The optional `ipa-precompute` sparse writer shares the tables and can
-  populate the remaining slots. These estimates exclude allocation
-  overhead and temporary work buffers.
+* With `native-kzg`, commitments and openings with at least 24 terms use
+  shifted bases. The original Lagrange basis supplies the first digit.
+  The table supplies 28 further multiples per slot (10.5 MiB). Smaller
+  vectors use full-width scalars. The unit opening file is checked
+  once and each selected point is decoded on demand. Concurrent openings
+  share the caller's Rayon pool. Each worker may retain a contiguous
+  scratch buffer of public points for up to 1,024 rows (about 2.72 MiB).
+  Larger buffers and scalar bytes are temporary. Native BLST verification
+  lazily stores up to 4,096 public slot factors from the checked verifier key.
+* IPA uses 256 × 64 × 8 public multiples (8 MiB) for commitments, the
+  first pair of proof sums and the first two basis folds. The original
+  bases are read from this table and checked against the parameter digest.
+  Sparse sums use signed four-bit digits. Dense sums reuse alternate
+  windows for signed byte digits with 128 temporary buckets per worker.
+  Later rounds and verification use the ordinary variable-base operations.
 * Use `cargo test --release --locked -p malt-core --no-default-features
   --features native-kzg` to test BLST without the prover tables.
   WebAssembly always skips the native prover tables.
@@ -85,7 +79,9 @@ the requested openings, including List bounds. Parallel scheduling leaves
 the IPA transcript and the serialized opening order unchanged.
 
 The Rust `query::prove_many` helper shares prepared vectors and openings
-only within one call, including the List metadata proof. It accepts one
+only within one call, including the List metadata proof. Batch and range
+generation plan up to 32 labels at a time on the caller thread. Independent
+openings run on the worker pool and results retain input order. It accepts one
 root and one lookup snapshot. Each result is an ordinary `Binding` with
 its own evidence. Repeated results are charged individually against the
 expanded proof budget. The helper introduces no wire format or host
@@ -99,11 +95,11 @@ The cache does not carry over to an unrelated request.
 ## Consumer boundaries
 
 * The [native and WebAssembly host](../bindings/README.md) has one byte
-  interface. The default implementation runs on CPU. For sparse IPA
-  commitments, the optional `ipa-precompute` feature builds a fixed-base
-  table lazily for each occupied slot when a vector has up to eight
-  populated cells. Dense commitments retain variable-base MSM. These
-  implementation choices do not change profile identifiers.
+  interface. The default implementation runs on CPU. When the native prover
+  table is absent, the optional `ipa-precompute` feature lazily builds
+  fixed-base tables for vectors with up to eight populated cells. When
+  the native table is present, no additional sparse table is allocated.
+  These choices leave profile identifiers unchanged.
 * The [CUDA crate](../accelerators/cuda/README.md) implements the optional
   KZG opening interface. Its single stream does not replicate the Go
   microbatch scheduler. Device correctness and throughput need hardware tests.
