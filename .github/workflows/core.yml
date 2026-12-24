@@ -35,7 +35,7 @@ jobs:
       - name: Exercise the Rust writer with pinned malt-ts in Chrome
         timeout-minutes: 15
         env:
-          MALT_TS_REV: ae9b2bb1810970b53d0803fb149dc6dc98274eac
+          MALT_TS_REV: d0520355a1f1903ec08b22ff6b62e88e7418d6de
           GOWORK: 'off'
         run: |
           ts="$RUNNER_TEMP/malt-ts"

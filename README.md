@@ -36,8 +36,9 @@ materialized vectors, prepared openings and decoded results as untrusted.
 Call `query::verify` or `wire::verify` before using an answer. A verified
 absence can stop an explicit path early. A missing physical node is an error.
 Use `Writer::encode` to serialize directly from a retained writer, or
-`Candidate::encode` for an existing candidate. Both honor the wire size
-limit. The host emits one node at a time into the result buffer.
+`Candidate::encode` for an existing candidate. The host emits one node at
+a time into the result buffer. Writer JSON has no application byte quota.
+Apply request limits at the service boundary before buffering input.
 For native streaming, pass a buffered sink to `Writer::write_candidate`.
 The caller controls the sink's byte limit and handles partial writes on error.
 Sessions default to caller-managed retention. Release unused handles

@@ -40,13 +40,14 @@ Load `target/release/libmalt_host.so` in a trusted native process. Instantiate
 `target/wasm32-unknown-unknown/release/malt_host.wasm` with an empty import
 object in a Worker. The module owns and exports its linear memory. Contexts retain handles
 until discard, clear or free. Applications should bound concurrent input
-and release unused handles. The 96 MiB byte limit on each argument and
-JSON output does not bound total heap use.
+and release unused handles. Set transport limits before buffering a request.
+Writer JSON has no fixed byte quota. Schema and proof rules still apply.
 
 1. Allocate one context with `malt_new` per independent session. Serialize
    calls on a context. Keep the pointer private to the host.
 2. For each argument, call `malt_input(ctx, slot, length)` and fill exactly
-   that many bytes. Each argument is bounded to 96 MiB. A failed allocation
+   that many bytes. ABI 1 lengths are unsigned 32-bit values. Each buffer must
+   fit a Rust slice and available memory. A failed input allocation
    cancels both inputs. In JavaScript, acquire a new view of `memory.buffer`
    after each allocation. In Go, copy into the returned native allocation.
 3. Call `malt_call(ctx, operation)`. Read `malt_size(ctx)` bytes starting at

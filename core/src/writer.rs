@@ -20,23 +20,13 @@ pub const DELTA: &str = "malt.authentication-delta/2";
 pub const BATCH: &str = "malt.authentication-batch/3";
 pub const RECEIPT: &str = "malt.authentication-receipt/3";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Vector {
-    #[serde(with = "binary")]
-    pub reference: Vec<u8>,
-    pub cells: Vec<Option<Bytes>>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Candidate {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub previous: String,
-    pub profile: String,
-    pub root: String,
-    pub state: State,
-    pub nodes: Vec<Vector>,
-}
+mod model;
+pub type Vector = model::Vector<Vec<Option<Bytes>>>;
+pub type Candidate = model::Candidate<Vec<Option<Bytes>>>;
+pub type Batch = model::Batch<Vec<Option<Bytes>>>;
+pub(crate) type InputCandidate = model::Candidate<model::SparseCells>;
+pub(crate) type InputBatch = model::Batch<model::SparseCells>;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
@@ -133,7 +123,7 @@ fn canonical(s: &str) -> Result<Cid> {
     require(c.to_string() == s, "noncanonical root")?;
     Ok(c)
 }
-impl Candidate {
+impl<C: model::CellSequence> model::Candidate<C> {
     fn validate_structure(&self) -> Result<Cid> {
         require(
             self.profile == CANDIDATE && !self.nodes.is_empty(),
@@ -151,7 +141,7 @@ impl Candidate {
         require(
             self.nodes
                 .iter()
-                .all(|n| !n.reference.is_empty() && n.cells.len() == width)
+                .all(|n| !n.reference.is_empty() && n.cells.width() == width)
                 && self.state.entries.iter().all(|e| !e.label.is_empty()),
             "invalid candidate vector or label",
         )?;
@@ -178,8 +168,8 @@ impl Candidate {
             let r = NodeRef::from_bytes(&n.reference)?;
             let cells = w.index.vector(&r)?;
             require(seen.insert(r), "duplicate vector")?;
-            for (raw, expected) in n.cells.iter().zip(cells) {
-                let bytes = raw.as_ref().map_or(&[][..], |c| c.0.as_slice());
+            for (raw, expected) in n.cells.slots().zip(cells) {
+                let bytes = raw.map_or(&[][..], |c| c.0.as_slice());
                 require(bytes == expected, "incorrect candidate cell")?
             }
         }
@@ -272,7 +262,21 @@ impl Writer {
     }
     /// Write the same JSON as export().encode() without a dense candidate copy.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        json::encode(&self.candidate_view())
+        // Every slot emits at least "null," or a longer encoded value.
+        // Start at the corresponding Vec growth step so a large sparse
+        // export does not repeatedly grow and copy the WASM heap.
+        let minimum = self
+            .index
+            .node_count()
+            .checked_mul(self.index.descriptor.vc_profile.slots() * 5)
+            .ok_or("candidate length overflow")?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(minimum.checked_next_power_of_two().unwrap_or(minimum))
+            .map_err(|_| "candidate output allocation failed")?;
+        self.write_candidate(&mut bytes)
+            .map_err(|_| "JSON encoding")?;
+        Ok(bytes)
     }
     /// Stream candidate JSON to a caller-managed sink. The sink controls the
     /// byte limit and may contain a partial document if writing fails.
@@ -431,15 +435,6 @@ impl Writer {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Batch {
-    pub profile: String,
-    pub transaction_id: String,
-    pub base: String,
-    pub root: String,
-    pub candidates: Vec<Candidate>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Receipt {
     pub profile: String,
     pub transaction_id: String,
@@ -448,7 +443,7 @@ pub struct Receipt {
     pub digest: String,
     pub durable_boundary: String,
 }
-impl Batch {
+impl<C: model::CellSequence> model::Batch<C> {
     /// Bind the structurally valid batch without attesting to its materialization.
     pub fn digest(&self) -> Result<String> {
         require(
@@ -505,6 +500,9 @@ impl Batch {
 impl Receipt {
     /// Check the acknowledgement only. Use Batch::validate for the materializations.
     pub fn validate(&self, batch: &Batch) -> Result<Cid> {
+        self.check(batch)
+    }
+    pub(crate) fn check<C: model::CellSequence>(&self, batch: &model::Batch<C>) -> Result<Cid> {
         require(
             self.profile == RECEIPT
                 && self.transaction_id == batch.transaction_id

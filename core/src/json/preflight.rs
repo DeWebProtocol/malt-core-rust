@@ -31,10 +31,12 @@ impl<'de> Visitor<'de> for Field<'_> {
         f.write_str("authentication field")
     }
     fn visit_str<E: Error>(self, v: &str) -> std::result::Result<(), E> {
-        if matches!(
-            self.name,
-            "label" | "steps[]" | "cell" | "metadata" | "proof" | "metadata_proof"
-        ) {
+        if !matches!(self.parent, "entries[]" | "changes[]")
+            && matches!(
+                self.name,
+                "label" | "steps[]" | "cell" | "metadata" | "proof" | "metadata_proof"
+            )
+        {
             let n = v.len() / 4 * 3
                 - usize::from(v.len() >= 4 && v.ends_with('='))
                 - usize::from(v.len() >= 4 && v.ends_with("=="));

@@ -165,10 +165,11 @@ The cache does not carry over to an unrelated request.
   callers can stream the same data to a sink with `Writer::write_candidate`. Import
   compares candidate cells directly with indexed blocks. Typed
   `Writer::export` still constructs a complete candidate.
-* The 96 MiB JSON limit applies to actual input and output bytes. Tree
-  construction, edits and candidate validation no longer reject sparse
-  trees based on estimated bytes per slot. The host still decodes the
-  input document in memory. The application controls concurrency, request
+* Writer JSON has no fixed input or output byte quota. The host scans cell
+  arrays sequentially and stores only non-null slots and their positions.
+  Receipt digests reproduce the full normalized sequence, including explicit
+  empty byte strings. The input bytes, decoded state and occupied cells
+  remain in memory. The application controls concurrency, request
   sizes and retained handles. `Session::default` has no application quota.
   `Session::new` allows explicit retention limits, charging shared
   subtrees by logical occurrence. Wire schema constraints still apply.

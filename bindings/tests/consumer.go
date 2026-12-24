@@ -9,14 +9,16 @@ package main
 import "C"
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"unsafe"
 )
 
 func call(ctx *C.MaltContext, op C.uint32_t, args ...[]byte) ([]byte, error) {
 	for _, arg := range args {
-		if len(arg) > 96<<20 {
+		if uint64(len(arg)) > math.MaxUint32 {
 			return nil, fmt.Errorf("argument too large")
 		}
 	}
@@ -28,7 +30,11 @@ func call(ctx *C.MaltContext, op C.uint32_t, args ...[]byte) ([]byte, error) {
 		copy(unsafe.Slice((*byte)(unsafe.Pointer(dst)), len(arg)), arg)
 	}
 	status := C.malt_call(ctx, op)
-	out := C.GoBytes(unsafe.Pointer(C.malt_output(ctx)), C.int(C.malt_size(ctx)))
+	size := uint64(C.malt_size(ctx))
+	if size > math.MaxInt {
+		return nil, fmt.Errorf("output too large")
+	}
+	out := bytes.Clone(unsafe.Slice((*byte)(unsafe.Pointer(C.malt_output(ctx))), int(size)))
 	if status != 0 {
 		return nil, fmt.Errorf("operation %d failed: %s", op, out)
 	}

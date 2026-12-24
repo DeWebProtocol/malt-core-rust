@@ -30,7 +30,7 @@ pub fn validate_receipt(data: &[u8], receipt: &[u8]) -> Result<String> {
     // A receipt binds a normalized batch, independent of the active writer.
     // Deserializing Profile still rejects any unsupported VC identifier.
     let receipt: Receipt = decode(receipt)?;
-    Ok(receipt.validate(&decode(data)?)?.to_string())
+    Ok(receipt.check(&decode::<InputBatch>(data)?)?.to_string())
 }
 #[derive(Default)]
 pub struct Computer(pub Session, Option<Profile>);
@@ -51,7 +51,7 @@ impl Computer {
         Writer::build(state)?.encode()
     }
     pub fn update(&self, base: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-        let candidate: Candidate = decode(base)?;
+        let candidate: InputCandidate = decode(base)?;
         self.check_backend(&candidate.state)?;
         let state = decode(data)?;
         self.check_backend(&state)?;
@@ -60,7 +60,7 @@ impl Computer {
         writer.update(state)?.encode()
     }
     pub fn validate_batch(&self, data: &[u8]) -> Result<String> {
-        let batch: Batch = decode(data)?;
+        let batch: InputBatch = decode(data)?;
         for c in &batch.candidates {
             self.check_backend(&c.state)?;
         }
@@ -76,7 +76,7 @@ impl Computer {
         encode(&self.0.retain(Writer::build(state)?)?)
     }
     pub fn import(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        let c: Candidate = decode(data)?;
+        let c: InputCandidate = decode(data)?;
         self.check_backend(&c.state)?;
         encode(&self.0.retain(c.import()?)?)
     }

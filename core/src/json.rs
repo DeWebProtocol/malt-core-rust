@@ -1,36 +1,11 @@
 //! Shared host encodings. Integer positions are canonical decimal strings.
-use crate::{require, MAX_BYTES};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
-// Bound serialized output at the byte interface as it is written. In
-// particular, stop before allocating a complete oversized JSON document.
-#[derive(Default)]
-struct Output(Vec<u8>);
-impl std::io::Write for Output {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > MAX_BYTES - self.0.len() {
-            return Err(std::io::Error::other("JSON size"));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+
 pub fn encode<T: Serialize>(value: &T) -> crate::Result<Vec<u8>> {
-    let mut output = Output::default();
-    serde_json::to_writer(&mut output, value).map_err(|e| {
-        if e.is_io() {
-            "JSON size"
-        } else {
-            "JSON encoding"
-        }
-    })?;
-    Ok(output.0)
+    serde_json::to_vec(value).map_err(|_| "JSON encoding")
 }
 pub fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> crate::Result<T> {
-    require(data.len() <= MAX_BYTES, "JSON size")?;
     preflight::check(data)?;
     serde_json::from_slice(data).map_err(|_| "invalid authentication JSON")
 }

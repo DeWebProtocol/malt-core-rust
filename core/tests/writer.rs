@@ -8,6 +8,44 @@ fn batch(w: &Writer) -> Batch {
         candidates: vec![w.export()],
     }
 }
+
+#[test]
+fn sparse_host_input_preserves_normalization_and_rejects_bad_vectors() -> Result<()> {
+    for profile in [Profile::Kzg4096, Profile::Ipa256] {
+        let mut state = State::new(Descriptor::direct_map(profile));
+        state.insert([0; 32], Cid::raw(b"first"));
+        state.insert([255; 32], Cid::raw(b"last"));
+        let writer = Writer::build(state)?;
+        let mut b = batch(&writer);
+        let initial = b.digest()?;
+        // The Go projection distinguishes empty bytes from a null slot.
+        b.candidates[0].nodes[0].cells[1] = Some(json::Bytes(vec![]));
+        let digest = b.validate()?;
+        assert_ne!(initial, digest);
+        let raw = serde_json::to_vec_pretty(&b).unwrap();
+        assert_eq!(host::validate_batch(&raw)?, digest);
+        let receipt = Receipt {
+            profile: RECEIPT.into(),
+            transaction_id: b.transaction_id.clone(),
+            base: b.base.clone(),
+            root: b.root.clone(),
+            digest,
+            durable_boundary: "ok".into(),
+        };
+        let ack = json::encode(&receipt)?;
+        assert_eq!(host::validate_receipt(&raw, &ack)?, b.root);
+        let candidate = &mut b.candidates[0];
+        candidate.nodes[0].cells.swap(0, 1);
+        assert!(host::Computer::default()
+            .import(&candidate.encode()?)
+            .is_err());
+        candidate.nodes[0].cells.pop();
+        let short = json::encode(&b)?;
+        assert!(host::validate_batch(&short).is_err());
+        assert!(host::validate_receipt(&short, &ack).is_err());
+    }
+    Ok(())
+}
 #[test]
 fn batch_binding() {
     let corpus: serde_json::Value =

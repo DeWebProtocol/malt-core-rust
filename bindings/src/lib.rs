@@ -5,7 +5,7 @@ use malt_core::{
     host::{Computer, Verdict},
     json::{self, Bytes},
     query::{self, Verification},
-    wire, Coordinate, Descriptor, Profile, Result, MAX_BYTES,
+    wire, Coordinate, Descriptor, Profile, Result,
 };
 use std::ptr;
 
@@ -126,7 +126,7 @@ pub unsafe extern "C" fn malt_input(ctx: *mut Context, slot: u32, len: u32) -> *
     };
     ctx.output = Vec::new();
     let len = len as usize;
-    if slot >= 2 || len > MAX_BYTES || ctx.args[slot as usize].is_some() {
+    if slot >= 2 || ctx.args[slot as usize].is_some() {
         ctx.args = Default::default();
         return ptr::null_mut();
     }
@@ -154,7 +154,11 @@ pub unsafe extern "C" fn malt_call(ctx: *mut Context, op: u32) -> i32 {
     };
     #[cfg(not(all(target_family = "wasm", feature = "wasm-kzg-precompute")))]
     let result = run(&mut ctx.computer, op, &args);
-    match result {
+    // Native Vec sizes can exceed the length field in ABI 1.
+    match result.and_then(|value| {
+        u32::try_from(value.len()).map_err(|_| "output exceeds ABI length")?;
+        Ok(value)
+    }) {
         Ok(value) => {
             ctx.output = value;
             0
