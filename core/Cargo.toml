@@ -7,6 +7,7 @@ publish.workspace = true
 [features]
 default = ["kzg-precompute", "ipa-compact"]
 kzg-precompute = ["native-kzg"]
+wasm-kzg-precompute = ["dep:ark-bls12-381", "dep:ark-ec", "dep:ark-ff"]
 ipa-compact = ["dep:ark-ec", "dep:ark-ff", "dep:ark-ed-on-bls12-381-bandersnatch", "dep:sha2"]
 native-kzg = ["dep:blst", "dep:kzg", "dep:rust-kzg-blst"]
 ipa-precompute = []
@@ -39,6 +40,7 @@ rust-kzg-blst = { workspace = true, optional = true }
 blst = { version = "=0.3.16", features = ["no-threads"], optional = true }
 
 [build-dependencies]
+ark-bls12-381 = { workspace = true, optional = true }
 ark-ec = { workspace = true, optional = true }
 ark-ff = { workspace = true, optional = true }
 ark-ed-on-bls12-381-bandersnatch = { version = "=0.5.0", optional = true }

@@ -5,20 +5,38 @@
 #[path = "src/ipa/parameters.rs"]
 mod parameters;
 
+#[cfg(feature = "wasm-kzg-precompute")]
+#[path = "src/kzg/window.rs"]
+mod window;
+
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(kzg_table)");
+    println!("cargo:rerun-if-changed=src/kzg/window.rs");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/ipa/parameters.rs");
     println!("cargo:rerun-if-changed=parameters/trusted_setup_writer.bin");
-    #[cfg(any(feature = "ipa-compact", feature = "kzg-precompute"))]
-    if std::env::var("CARGO_CFG_TARGET_FAMILY").unwrap() != "wasm" {
+    if std::env::var("CARGO_CFG_TARGET_FAMILY").unwrap() == "wasm" {
+        #[cfg(feature = "wasm-kzg-precompute")]
+        {
+            generate::wasm_kzg();
+            println!("cargo:rustc-cfg=kzg_table");
+        }
+    } else {
         #[cfg(feature = "ipa-compact")]
         generate::ipa();
         #[cfg(feature = "kzg-precompute")]
-        generate::kzg();
+        {
+            generate::kzg();
+            println!("cargo:rustc-cfg=kzg_table");
+        }
     }
 }
 
-#[cfg(any(feature = "ipa-compact", feature = "kzg-precompute"))]
+#[cfg(any(
+    feature = "ipa-compact",
+    feature = "kzg-precompute",
+    feature = "wasm-kzg-precompute"
+))]
 mod generate {
     use std::{
         fs::File,
@@ -60,6 +78,36 @@ mod generate {
             }
         }
         bases.flush().unwrap();
+        out.flush().unwrap();
+    }
+
+    #[cfg(feature = "wasm-kzg-precompute")]
+    pub(super) fn wasm_kzg() {
+        use super::window::{BITS, EXTRA};
+        use ark_bls12_381::{Fq, G1Affine, G1Projective};
+        use ark_ec::CurveGroup;
+        use ark_ff::{AdditiveGroup, PrimeField};
+
+        let mut out = output("kzg-wasm.bin");
+        for bytes in include_bytes!("parameters/trusted_setup_writer.bin").chunks_exact(96) {
+            let base = G1Affine::new_unchecked(
+                Fq::from_be_bytes_mod_order(&bytes[..48]),
+                Fq::from_be_bytes_mod_order(&bytes[48..]),
+            );
+            let mut p = G1Projective::from(base);
+            let mut row = [p; EXTRA];
+            for item in &mut row {
+                for _ in 0..BITS {
+                    p.double_in_place();
+                }
+                *item = p;
+            }
+            for point in G1Projective::normalize_batch(&row) {
+                for limb in point.x.0.as_ref().iter().chain(point.y.0.as_ref()) {
+                    out.write_all(&limb.to_le_bytes()).unwrap();
+                }
+            }
+        }
         out.flush().unwrap();
     }
 

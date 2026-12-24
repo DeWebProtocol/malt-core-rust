@@ -8,6 +8,7 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [features]
+wasm-kzg-precompute = ["malt-core/wasm-kzg-precompute"]
 ipa-precompute = ["malt-core/ipa-precompute"]
 native-asm = ["malt-core/native-asm"]
 

@@ -12,6 +12,19 @@ cargo build --release --locked -p malt-host --target wasm32-unknown-unknown
 bindings/tests/run.sh
 ```
 
+The default WASM artifact uses KZG Direct. To build an alternative writer
+with a 7.875 MiB embedded table, run
+
+```sh
+cargo build --release --locked -p malt-host --target wasm32-unknown-unknown --features wasm-kzg-precompute
+```
+
+Both builds write `target/wasm32-unknown-unknown/release/malt_host.wasm`.
+Copy each artifact before rebuilding if comparing them. They accept the same
+ABI and produce identical commitments and proofs. The table is only used by
+KZG commitments and openings. Loading the default build for verifier Workers
+avoids carrying the extra table in each verifier's linear memory.
+
 The test script runs [a C caller](tests/native.c) and [a Node caller](tests/abi.mjs).
 Load `target/release/libmalt_host.so` in a trusted native process. Instantiate
 `target/wasm32-unknown-unknown/release/malt_host.wasm` with an empty import

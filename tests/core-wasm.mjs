@@ -10,3 +10,7 @@ test("verify Go JSON and ProofList evidence inside Rust WASM", () => {
 test("prepare, import, prove and verify both profiles inside Rust WASM", () => {
   assert.equal(instance.exports.writer_roundtrip(), 2);
 });
+test("WASM KZG profile, commitments and proofs match Direct", () => {
+  const enabled = process.env.MALT_TEST_WASM_PRECOMPUTE === "1";
+  assert.equal(instance.exports.kzg_table_roundtrip(), enabled ? 8 : 0);
+});

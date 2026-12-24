@@ -4,6 +4,10 @@ use ark_bls12_381::{Bls12_381, Fq, G1Projective, G2Affine};
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, VariableBaseMSM};
 use ark_ff::{PrimeField, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+#[cfg(kzg_table)]
+#[path = "precomputed.rs"]
+pub(super) mod precomputed;
+
 pub(super) fn point(bytes: &[u8; 96]) -> Result<G1Affine> {
     // The pinned assets are validated uncompressed big-endian coordinates.
     Ok(G1Affine::new_unchecked(

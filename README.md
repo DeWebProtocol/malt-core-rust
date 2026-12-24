@@ -148,11 +148,14 @@ fn example() -> Result<()> {
 | `IpaProfile::Direct` | None | Uses ordinary MSM |
 | `IpaProfile::Compact` | 8 MiB | Embedded by default on native builds, otherwise generated at construction |
 | `IpaProfile::Fast` | 222.75 MiB | Constructed on request on native targets |
-| `KzgProfile::Direct` | None | Uses full-width scalars |
-| `KzgProfile::Precomputed` | 10.5 MiB | Requires native `kzg-precompute` |
+| `KzgProfile::Direct` | None | Uses the original basis |
+| `KzgProfile::Precomputed` | 10.5 MiB native, 7.875 MiB WASM | Native `kzg-precompute` or opt-in `wasm-kzg-precompute` |
 
 The default native build selects Compact and Precomputed. WebAssembly
-defaults to Direct for both. KZG Precomputed needs no startup table build
+defaults to Direct for both. Build a WASM writer with
+`--features wasm-kzg-precompute` to make Precomputed the KZG default for
+that artifact. Verifiers can use the smaller default WASM artifact.
+KZG Precomputed needs no startup table build
 or external file. Cargo embeds the read-only table in the binary. First
 use touches the required pages and can allocate worker scratch space.
 See the [memory details](docs/migration.md) when sizing worker pools.

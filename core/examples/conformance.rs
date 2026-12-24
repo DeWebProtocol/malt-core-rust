@@ -46,3 +46,35 @@ pub extern "C" fn writer_roundtrip() -> usize {
     }
     2
 }
+
+/// Exercise the actual compiled WASM backend, including sparse high slots,
+/// the direct fallback, and the full table. Check hit and absence openings.
+#[cfg(target_family = "wasm")]
+#[no_mangle]
+pub extern "C" fn kzg_table_roundtrip() -> usize {
+    let selected = Execution::new(IpaProfile::Direct, KzgProfile::Precomputed);
+    if !cfg!(feature = "wasm-kzg-precompute") {
+        assert!(selected.is_err());
+        assert_eq!(Execution::default().kzg_profile(), KzgProfile::Direct);
+        return 0;
+    }
+    let table = selected.unwrap();
+    assert_eq!(Execution::default().kzg_profile(), KzgProfile::Precomputed);
+    let direct = Execution::new(IpaProfile::Direct, KzgProfile::Direct).unwrap();
+    let p = Profile::Kzg4096;
+    let sizes = [0, 23, 24, 25, 127, 128, 129, 4096];
+    for n in sizes {
+        let mut cells = vec![Vec::new(); 4096];
+        for j in 0..n {
+            let i = (4095 + 73 * j) % 4096;
+            cells[i] = (i as u32).to_be_bytes().to_vec();
+        }
+        let root = direct.commit(p, &cells).unwrap();
+        assert_eq!(table.commit(p, &cells).unwrap(), root);
+        for i in [0, 4095] {
+            let proof = table.prove_cell(p, &root, &cells, i).unwrap();
+            assert_eq!(proof, direct.prove_cell(p, &root, &cells, i).unwrap());
+        }
+    }
+    sizes.len()
+}

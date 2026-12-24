@@ -72,7 +72,10 @@ fn execution_profiles_bind_identical_bytes() -> Result<()> {
 fn kzg_selection_is_independent() -> Result<()> {
     let direct = Execution::new(IpaProfile::Direct, KzgProfile::Direct)?;
     let selected = Execution::new(IpaProfile::Direct, KzgProfile::Precomputed);
-    if cfg!(all(feature = "kzg-precompute", not(target_family = "wasm"))) {
+    if cfg!(any(
+        all(feature = "kzg-precompute", not(target_family = "wasm")),
+        all(feature = "wasm-kzg-precompute", target_family = "wasm")
+    )) {
         assert_eq!(Execution::default().kzg_profile(), KzgProfile::Precomputed);
         let other = selected?;
         assert_eq!(other.ipa_profile(), IpaProfile::Direct);

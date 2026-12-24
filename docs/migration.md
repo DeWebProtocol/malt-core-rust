@@ -57,7 +57,7 @@ data and are separate from the per-tree materialization budget.
   table. Account for the binary size, resident pages, and worker scratch
   separately. The first commit also validates and loads the original setup
   for both KZG modes.
-* With `KzgProfile::Precomputed`, commitments and openings with at least 24 terms use
+* On native targets with `KzgProfile::Precomputed`, commitments and openings with at least 24 terms use
   shifted bases. The original Lagrange basis supplies the first digit.
   The table supplies 28 further multiples per slot (10.5 MiB). Smaller
   vectors follow the Direct path. The unit opening file is checked
@@ -66,7 +66,15 @@ data and are separate from the per-tree materialization budget.
   scratch buffer of public points for up to 1,024 rows (about 2.72 MiB).
   Larger buffers and scalar bytes are temporary. Native BLST verification
   lazily stores up to 4,096 public slot factors from the checked verifier key.
-* KZG Direct uses the existing BLST kernels without shifted bases. Parallel
+* WASM defaults to `KzgProfile::Direct`. Enabling `wasm-kzg-precompute` on
+  `malt-core` or `malt-host` builds a single-threaded arkworks table and
+  selects Precomputed for that WASM artifact. The original basis supplies
+  the low digit. Each of 4,096 slots has 21 additional points of 96 bytes
+  at 12-bit intervals, adding 7.875 MiB to the module data. Fewer than 24
+  terms use Direct. For 24 through 127 terms the implementation splits each
+  12-bit window into two 6-bit groups to reduce the number of buckets.
+  This option leaves native builds, verification and proof formats unchanged.
+* Native KZG Direct uses the existing BLST kernels without shifted bases. Parallel
   calls split scalar bytes into ordered columns and combine partial results
   in positional order. Concurrent openings share the Rayon worker budget.
   The one-worker path keeps a single full-width call.

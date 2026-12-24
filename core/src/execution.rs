@@ -18,7 +18,7 @@ pub enum IpaProfile {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KzgProfile {
     Direct,
-    /// Requires the native kzg-precompute feature.
+    /// Requires kzg-precompute on native targets or wasm-kzg-precompute on WASM.
     Precomputed,
 }
 
@@ -44,8 +44,7 @@ impl Execution {
     /// explicitly. No global setting or worker-local state is changed.
     pub fn new(ipa: IpaProfile, kzg: KzgProfile) -> Result<Self> {
         require(
-            kzg == KzgProfile::Direct
-                || cfg!(all(feature = "kzg-precompute", not(target_family = "wasm"))),
+            kzg == KzgProfile::Direct || cfg!(kzg_table),
             "KZG precomputation unavailable",
         )?;
         let table = match ipa {
@@ -84,7 +83,7 @@ impl Default for Execution {
                 IpaProfile::Direct
             }
         };
-        let kzg = if cfg!(all(feature = "kzg-precompute", not(target_family = "wasm"))) {
+        let kzg = if cfg!(kzg_table) {
             KzgProfile::Precomputed
         } else {
             KzgProfile::Direct

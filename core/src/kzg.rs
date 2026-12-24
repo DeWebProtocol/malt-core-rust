@@ -11,6 +11,8 @@ use ark_ff::{batch_inversion, Field, PrimeField, Zero};
     path = "kzg/portable.rs"
 )]
 mod backend;
+#[cfg(all(target_family = "wasm", kzg_table))]
+mod window;
 pub(crate) use backend::verify;
 use backend::{msm, point, G1Affine};
 use sha2::{Digest, Sha256};
@@ -89,11 +91,7 @@ pub(crate) fn commit<'a>(
         .filter(|(_, c)| !c.is_empty())
         .map(|(i, c)| (i, scalar(c)))
         .unzip();
-    #[cfg(all(
-        feature = "native-kzg",
-        feature = "kzg-precompute",
-        not(target_family = "wasm")
-    ))]
+    #[cfg(kzg_table)]
     if _profile == crate::KzgProfile::Precomputed
         && indices.len() >= backend::precomputed::MIN_TERMS
     {
@@ -163,11 +161,7 @@ pub(crate) fn open(
         diagonal -= *a * z[j];
     }
     coeff[at] = diagonal / z[i];
-    #[cfg(all(
-        feature = "native-kzg",
-        feature = "kzg-precompute",
-        not(target_family = "wasm")
-    ))]
+    #[cfg(kzg_table)]
     if _profile == crate::KzgProfile::Precomputed
         && indices.len() >= backend::precomputed::MIN_TERMS
     {
