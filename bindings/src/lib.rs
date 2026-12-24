@@ -75,7 +75,7 @@ fn run(computer: &mut Computer, op: u32, args: &[Option<Vec<u8>>; 2]) -> Result<
             if req.validate()? != *writer.root() {
                 return Err("request root differs from handle");
             }
-            let response = query::execute(&req, writer.nodes())?;
+            let response = writer.execution().execute(&req, writer.nodes())?;
             if op == 13 {
                 json::encode(&response)
             } else {

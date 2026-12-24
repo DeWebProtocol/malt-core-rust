@@ -68,7 +68,7 @@ try {
 assert.equal(api.malt_new_ipa(3), 0)
 const ipa = { descriptor: { layout: 1, derivation_profile: 2, vc_profile: 2 },
   entries: [{ label: 'eA==', target: { '/': 'bafkqaaa' } }] }
-let expected
+let expected, expectedProof
 for (const profile of [0, 1, 2]) {
   const writer = api.malt_new_ipa(profile)
   assert(writer)
@@ -78,8 +78,15 @@ for (const profile of [0, 1, 2]) {
     const candidate = run(1, json(ipa))
     expected ??= candidate
     assert.deepEqual(candidate, expected)
-    const { handle } = JSON.parse(decode(run(4, candidate)))
+    const { handle, root } = JSON.parse(decode(run(4, candidate)))
     assert.deepEqual(run(6, text(handle)), expected)
+    const request = { profile: 'malt.authentication/5', root, steps: [], operation: 'binding', label: 'eA==' }
+    const result = JSON.parse(decode(run(13, text(handle), json(request))))
+    assert(JSON.parse(decode(run(11, json({ request, result })))).valid)
+    const proof = run(14, text(handle), json(request))
+    expectedProof ??= proof
+    assert.deepEqual(proof, expectedProof)
+    run(15, json(request), proof)
   } finally {
     api.malt_free(writer)
   }
