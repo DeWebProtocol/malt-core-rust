@@ -12,12 +12,12 @@ const decode = b => new TextDecoder('utf-8', { fatal: true }).decode(b)
 const call = (op, ...args) => invoke(ctx, op, ...args)
 function invoke(ctx, op, ...args) {
   for (const [i, bytes] of args.entries()) {
-    const p = api.malt_input(ctx, i, bytes.length)
+    const p = api.malt_input(ctx, i, bytes.length) >>> 0
     assert(p)
     new Uint8Array(api.memory.buffer, p, bytes.length).set(bytes)
   }
   const status = api.malt_call(ctx, op)
-  const out = new Uint8Array(api.memory.buffer, api.malt_output(ctx), api.malt_size(ctx)).slice()
+  const out = new Uint8Array(api.memory.buffer, api.malt_output(ctx) >>> 0, api.malt_size(ctx)).slice()
   if (status) throw Error(decode(out))
   return out
 }
@@ -64,6 +64,27 @@ try {
 } finally {
   api.malt_free(ctx)
 }
+
+assert.equal(api.malt_new_ipa(3), 0)
+const ipa = { descriptor: { layout: 1, derivation_profile: 2, vc_profile: 2 },
+  entries: [{ label: 'eA==', target: { '/': 'bafkqaaa' } }] }
+let expected
+for (const profile of [0, 1, 2]) {
+  const writer = api.malt_new_ipa(profile)
+  assert(writer)
+  try {
+    const run = (op, ...args) => invoke(writer, op, ...args)
+    assert.throws(() => run(3, json({ ...ipa, descriptor: { ...ipa.descriptor, vc_profile: 1 } })), /backend/)
+    const candidate = run(1, json(ipa))
+    expected ??= candidate
+    assert.deepEqual(candidate, expected)
+    const { handle } = JSON.parse(decode(run(4, candidate)))
+    assert.deepEqual(run(6, text(handle)), expected)
+  } finally {
+    api.malt_free(writer)
+  }
+}
+console.log('WASM IPA Direct, Compact and Fast writer parity passed')
 
 // Exercise the production module, with a handle and proof created before install.
 if (process.env.MALT_TEST_WASM_PRECOMPUTE === '1') {

@@ -1,4 +1,4 @@
-//! Native tables of public IPA bases. Only indices and scalar digits
+//! Fixed-base tables of public IPA bases. Only indices and scalar digits
 //! vary between calls. No caller data is retained in the table.
 use super::*;
 

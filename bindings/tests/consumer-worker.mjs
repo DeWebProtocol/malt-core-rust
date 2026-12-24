@@ -25,11 +25,11 @@ parentPort.on('message', message => {
     throw Error('invalid test Worker request')
   }
   for (const [slot, value] of args.entries()) {
-    const p = api.malt_input(ctx, slot, value.length)
+    const p = api.malt_input(ctx, slot, value.length) >>> 0
     if (!p) throw Error('input rejected')
     new Uint8Array(api.memory.buffer, p, value.length).set(value)
   }
   const status = api.malt_call(ctx, operations.get(method))
-  const result = decode.decode(new Uint8Array(api.memory.buffer, api.malt_output(ctx), api.malt_size(ctx)))
+  const result = decode.decode(new Uint8Array(api.memory.buffer, api.malt_output(ctx) >>> 0, api.malt_size(ctx)))
   parentPort.postMessage({ type: 'response', ...target, id, [status ? 'error' : 'result']: result })
 })

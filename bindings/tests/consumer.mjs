@@ -19,12 +19,12 @@ assert.equal(api.malt_abi(), 1)
 const ctx = api.malt_new()
 function call(op, ...args) {
   args.forEach((arg, i) => {
-    const p = api.malt_input(ctx, i, arg.length)
+    const p = api.malt_input(ctx, i, arg.length) >>> 0
     assert(p)
     new Uint8Array(api.memory.buffer, p, arg.length).set(arg)
   })
   assert.equal(api.malt_call(ctx, op), 0)
-  return new TextDecoder().decode(new Uint8Array(api.memory.buffer, api.malt_output(ctx), api.malt_size(ctx)))
+  return new TextDecoder().decode(new Uint8Array(api.memory.buffer, api.malt_output(ctx) >>> 0, api.malt_size(ctx)))
 }
 const provider = {
   authentication: s => call(11, text(s)),

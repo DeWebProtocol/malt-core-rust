@@ -8,7 +8,7 @@ pub enum IpaProfile {
     Direct,
     /// Uniform signed four-bit windows, with an 8 MiB affine table.
     Compact,
-    /// Native only. Signed 16-bit windows at slots 0..5, eight bits elsewhere.
+    /// Signed 16-bit windows at slots 0..5, eight bits elsewhere.
     Fast,
     /// Optional lazy acceleration for vectors of at most eight populated cells.
     #[cfg(feature = "ipa-precompute")]
@@ -51,13 +51,7 @@ impl Execution {
         let table = match ipa {
             IpaProfile::Direct => None,
             IpaProfile::Compact => Some(ipa::Table::compact()?),
-            IpaProfile::Fast => {
-                require(
-                    !cfg!(target_family = "wasm"),
-                    "IPA Fast requires a native target",
-                )?;
-                Some(ipa::Table::fast()?)
-            }
+            IpaProfile::Fast => Some(ipa::Table::fast()?),
             #[cfg(feature = "ipa-precompute")]
             IpaProfile::Sparse => None,
         };

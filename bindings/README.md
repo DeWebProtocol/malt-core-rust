@@ -25,6 +25,11 @@ build script's `OUT_DIR`. Use the matching Cargo build output and the
 malt-ts development builder to copy the pair. Only the expected digest is
 embedded in the module.
 
+For an IPA-only Worker, call `malt_new_ipa(profile)` with 0 (Direct), 1
+(Compact), or 2 (Fast). Unknown profiles return null. Each context builds
+its tables once and shares them with retained writers. Fast needs about
+223 MiB for its table alone. Choose it only on capable devices.
+
 For a KZG-only Worker use `malt_new_kzg()` in the feature build. Operation
 16 takes no inputs and returns JSON with `format` (`malt.kzg4096.shifted-12`),
 `length`, `sha256` (lowercase hex) and `installed`. Operation 17 takes only
@@ -49,7 +54,7 @@ Writer JSON has no fixed byte quota. Schema and proof rules still apply.
    that many bytes. ABI 1 lengths are unsigned 32-bit values. Each buffer must
    fit a Rust slice and available memory. A failed input allocation
    cancels both inputs. In JavaScript, acquire a new view of `memory.buffer`
-   after each allocation. In Go, copy into the returned native allocation.
+   after each allocation. Convert wasm32 pointer results to unsigned offsets with `>>> 0`. In Go, copy into the returned native allocation.
 3. Call `malt_call(ctx, operation)`. Read `malt_size(ctx)` bytes starting at
    `malt_output(ctx)` before mutating the context again. Treat a nonzero
    status as a failure. On a successful MALT_VERIFY call, also require

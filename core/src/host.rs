@@ -33,11 +33,15 @@ pub fn validate_receipt(data: &[u8], receipt: &[u8]) -> Result<String> {
     Ok(receipt.check(&decode::<InputBatch>(data)?)?.to_string())
 }
 #[derive(Default)]
-pub struct Computer(pub Session, Option<Profile>);
+pub struct Computer(pub Session, Option<Profile>, Execution);
 impl Computer {
     /// Constrain writer computations to one Worker backend.
     pub fn for_profile(profile: Profile) -> Self {
-        Self(Session::default(), Some(profile))
+        Self::with_execution(profile, Execution::default())
+    }
+    /// Share the selected execution tables across all operations on this host.
+    pub fn with_execution(profile: Profile, execution: Execution) -> Self {
+        Self(Session::default(), Some(profile), execution)
     }
     fn check_backend(&self, state: &State) -> Result<()> {
         require(
@@ -48,14 +52,14 @@ impl Computer {
     pub fn prepare(&self, data: &[u8]) -> Result<Vec<u8>> {
         let state = decode(data)?;
         self.check_backend(&state)?;
-        Writer::build(state)?.encode()
+        self.2.writer(state)?.encode()
     }
     pub fn update(&self, base: &[u8], data: &[u8]) -> Result<Vec<u8>> {
         let candidate: InputCandidate = decode(base)?;
         self.check_backend(&candidate.state)?;
         let state = decode(data)?;
         self.check_backend(&state)?;
-        let writer = candidate.import()?;
+        let writer = candidate.import_with(&self.2)?;
         drop(candidate);
         writer.update(state)?.encode()
     }
@@ -64,7 +68,7 @@ impl Computer {
         for c in &batch.candidates {
             self.check_backend(&c.state)?;
         }
-        batch.validate()
+        batch.validate_with(&self.2)
     }
     /// Receipt checks are independent of the selected computation backend.
     pub fn validate_receipt(&self, data: &[u8], receipt: &[u8]) -> Result<String> {
@@ -73,12 +77,12 @@ impl Computer {
     pub fn create(&mut self, data: &[u8]) -> Result<Vec<u8>> {
         let state = decode(data)?;
         self.check_backend(&state)?;
-        encode(&self.0.retain(Writer::build(state)?)?)
+        encode(&self.0.retain(self.2.writer(state)?)?)
     }
     pub fn import(&mut self, data: &[u8]) -> Result<Vec<u8>> {
         let c: InputCandidate = decode(data)?;
         self.check_backend(&c.state)?;
-        encode(&self.0.retain(c.import()?)?)
+        encode(&self.0.retain(c.import_with(&self.2)?)?)
     }
     pub fn apply(&mut self, handle: &str, data: &[u8]) -> Result<Vec<u8>> {
         let delta: Delta = decode(data)?;

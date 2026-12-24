@@ -50,7 +50,6 @@ fn execution_profiles_bind_identical_bytes() -> Result<()> {
     let prepared = direct.prepare(p, &root, cells.clone())?;
     for ipa in [
         IpaProfile::Compact,
-        #[cfg(not(target_family = "wasm"))]
         IpaProfile::Fast,
         #[cfg(feature = "ipa-precompute")]
         IpaProfile::Sparse,

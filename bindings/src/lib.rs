@@ -116,8 +116,28 @@ pub extern "C" fn malt_new_kzg() -> *mut Context {
     }))
 }
 
+/// Select the IPA execution policy once for the lifetime of the Worker.
+#[cfg(target_family = "wasm")]
+#[no_mangle]
+pub extern "C" fn malt_new_ipa(profile: u32) -> *mut Context {
+    use malt_core::{Execution, IpaProfile, KzgProfile};
+    let ipa = match profile {
+        0 => IpaProfile::Direct,
+        1 => IpaProfile::Compact,
+        2 => IpaProfile::Fast,
+        _ => return ptr::null_mut(),
+    };
+    let Ok(execution) = Execution::new(ipa, KzgProfile::Direct) else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(Context {
+        computer: Computer::with_execution(Profile::Ipa256, execution),
+        ..Context::default()
+    }))
+}
+
 /// # Safety
-/// Pass null or a live context from malt_new with no other outstanding accesses.
+/// Pass null or a live context from a constructor with no other outstanding accesses.
 /// Write exactly len bytes before calling malt_call. Do not free the buffer.
 #[no_mangle]
 pub unsafe extern "C" fn malt_input(ctx: *mut Context, slot: u32, len: u32) -> *mut u8 {

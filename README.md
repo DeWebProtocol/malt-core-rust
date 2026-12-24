@@ -154,7 +154,7 @@ fn example() -> Result<()> {
 |---|---:|---|
 | `IpaProfile::Direct` | None | Uses ordinary MSM |
 | `IpaProfile::Compact` | 8 MiB | Embedded by default on native builds, otherwise generated at construction |
-| `IpaProfile::Fast` | 222.75 MiB | Constructed on request on native targets |
+| `IpaProfile::Fast` | 222.75 MiB | Constructed on request on native and WASM targets |
 | `KzgProfile::Direct` | None | Uses the original basis |
 | `KzgProfile::Precomputed` | 10.5 MiB native, 7.875 MiB WASM | Native `kzg-precompute` or opt-in `wasm-kzg-precompute` |
 

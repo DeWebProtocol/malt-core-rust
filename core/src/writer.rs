@@ -490,9 +490,12 @@ impl<C: model::CellSequence> model::Batch<C> {
     }
     /// Validate every closed materialization and dependency before exposing the digest.
     pub fn validate(&self) -> Result<String> {
+        self.validate_with(&Execution::default())
+    }
+    pub(crate) fn validate_with(&self, execution: &Execution) -> Result<String> {
         let digest = self.digest()?;
         for c in &self.candidates {
-            c.import()?;
+            c.import_with(execution)?;
         }
         Ok(digest)
     }

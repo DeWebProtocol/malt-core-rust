@@ -96,13 +96,13 @@ data and are shared across trees.
   allocation and initialization overhead. The constructor uses the
   caller's Rayon pool and normalizes points in chunks. Cloned executions,
   retained writers and prepared openings share these rows. The last owner
-  releases the allocation. Fast is unavailable on WebAssembly.
+  releases the allocation. WASM Workers can opt into Fast when device memory permits.
 * Rust callers select profiles with `Execution::new`. Methods for tree
   construction, stored edits, retained writers, primitive commitments,
   queries, ranges and hybrid proofs all accept the selection through the
   execution object. Use `Candidate::import_with` or `Execution::recover`
-  to choose a new local policy when restoring state. The byte ABI continues
-  to use build defaults. Unsupported settings return an error.
+  to choose a new local policy when restoring state. The generic host continues
+  to use build defaults. WASM also exposes `malt_new_ipa` for explicit profile selection.
 * Use `cargo test --release --locked -p malt-core --no-default-features
   --features native-kzg` to test BLST without the prover tables.
   WebAssembly always skips the native prover tables.

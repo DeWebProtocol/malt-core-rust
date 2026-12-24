@@ -32,6 +32,8 @@ MaltContext *malt_new(void);
 #ifdef __wasm__
 /* Requires wasm-kzg-precompute. Rejects non-KZG writer states. */
 MaltContext *malt_new_kzg(void);
+/* IPA only. 0 = Direct, 1 = Compact, 2 = Fast. Other values return NULL. */
+MaltContext *malt_new_ipa(uint32_t profile);
 #endif
 /* Use one live context per session, serially. Handles are decimal UTF-8
  * without a terminator and belong only to their originating context.
