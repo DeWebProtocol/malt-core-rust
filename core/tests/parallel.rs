@@ -158,3 +158,45 @@ fn prepared_openings_across_sparse_and_dense_vectors() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn batch_bindings_share_only_one_snapshot() -> Result<()> {
+    use std::cell::Cell;
+    struct Counted(Nodes, Cell<usize>);
+    impl Lookup for Counted {
+        fn get_node(&self, key: &NodeRef) -> Result<Arc<Cells>> {
+            self.1.set(self.1.get() + 1);
+            self.0.get_node(key)
+        }
+    }
+    for profile in [Profile::Kzg4096, Profile::Ipa256] {
+        for d in [Descriptor::map(profile), Descriptor::list(profile)] {
+            let mut state = State::new(d);
+            let labels = [1u64, 0, 1, 3].map(u64::to_be_bytes);
+            for label in &labels[..2] {
+                state.insert(*label, Cid::raw(label));
+            }
+            let mut store = Counted(Nodes::default(), Cell::new(0));
+            let root = state.build(&mut store.0)?;
+            let bindings = query::prove_many(&root, &labels, &store)?;
+            assert_eq!(store.1.get(), 1);
+            assert_eq!(bindings.len(), labels.len());
+            for (label, binding) in labels.iter().zip(&bindings) {
+                assert_eq!(*binding, query::prove(&root, label, &store.0)?);
+                binding.verify(&root, label)?;
+            }
+            assert_eq!(bindings[0], bindings[2]);
+            assert!(!bindings[3].present);
+            assert!(query::prove_many(&root, &[&labels[0][..], &[]], &store).is_err());
+            store.0 = Nodes::default();
+            assert!(query::prove_many(&root, &labels, &store).is_err());
+            assert!(query::prove_many(&root, &[] as &[&[u8]], &store).is_err());
+            let many = vec![labels[0]; query::MAX_RANGE as usize + 1];
+            assert_eq!(
+                query::prove_many(&root, &many, &store),
+                Err("invalid binding count")
+            );
+        }
+    }
+    Ok(())
+}

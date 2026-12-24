@@ -9,6 +9,7 @@ crate-type = ["cdylib"]
 
 [features]
 ipa-precompute = ["malt-core/ipa-precompute"]
+native-asm = ["malt-core/native-asm"]
 
 [dependencies]
 malt-core = { path = "../core" }

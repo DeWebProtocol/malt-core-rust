@@ -66,8 +66,11 @@ pub(crate) fn verify(root: &[u8], i: usize, cell: &[u8], witness: &[u8]) -> Resu
         .map_err(|e| *e)?;
     let y = FsFr::from_u64_arr(&scalar(cell).into_bigint().0);
     let z = FsFr::from_u64_arr(&domain()[i].into_bigint().0);
-    let u = decode(root)?.sub(&FsG1::generator().mul(&y));
-    let v = a.sub(&g.mul(&z));
+    let root = decode(root)?;
+    let (u, v) = rayon::join(
+        || root.sub(&FsG1::generator().mul(&y)),
+        || a.sub(&g.mul(&z)),
+    );
     require(
         pairings_verify(&u, g, &decode(witness)?, &v),
         "invalid KZG opening",
@@ -82,10 +85,12 @@ pub(super) mod precomputed {
     const DIGITS: usize = (Fr::MODULUS_BIT_SIZE as usize).div_ceil(BITS);
     type Row = [G1Affine; DIGITS];
 
+    static ROWS: [OnceLock<Box<Row>>; 4096] = [const { OnceLock::new() }; 4096];
+    pub(crate) const MIN_TERMS: usize = 24;
+
     // Row j stores 2^(BITS*k) times the pinned Lagrange basis point j.
     // Derive rows lazily, independently of the vector or opening position.
     fn row(index: usize, base: G1Affine) -> &'static Row {
-        static ROWS: [OnceLock<Box<Row>>; 4096] = [const { OnceLock::new() }; 4096];
         ROWS[index].get_or_init(|| {
             let mut point = FsG1Affine(base).to_proj();
             let mut points = [point; DIGITS];
@@ -122,7 +127,10 @@ pub(super) mod precomputed {
         let len = DIGITS * indices.len();
         // Just below BLST's nine-bit window threshold, a few zero terms
         // cost less than processing the high digit in another pass.
-        let capacity = if (1536..2048).contains(&len) {
+        let capacity = if (3072..4096).contains(&len) {
+            // At 4096 points BLST handles all nine bits in its first pass.
+            4096
+        } else if (1536..2048).contains(&len) {
             2048
         } else {
             len
@@ -139,24 +147,48 @@ pub(super) mod precomputed {
         FsG1(points.mult(&bytes, BITS))
     }
 
+    fn sum(base: &[G1Affine], indices: &[usize], values: &[Fr], concurrent: usize) -> FsG1 {
+        let threads = rayon::current_num_threads();
+        // Concurrent openings of the same List vector already share the
+        // pool. Use larger chunks when the pool divides evenly between them.
+        let workers = if threads.is_multiple_of(concurrent) {
+            threads / concurrent
+        } else {
+            threads
+        };
+        let chunk = indices.len().div_ceil(workers).max(8);
+        indices
+            .par_chunks(chunk)
+            .zip(values.par_chunks(chunk))
+            .map(|(idx, v)| partial(base, idx, v))
+            .reduce_with(|a, b| a.add_or_dbl(&b))
+            .unwrap_or_else(FsG1::zero)
+    }
+
+    // Never build a table just for a commit. A writer with no prior proofs
+    // keeps its normal first-build cost and memory footprint.
+    pub(crate) fn warm_commit(
+        base: &[G1Affine],
+        indices: &[usize],
+        values: &[Fr],
+    ) -> Option<Vec<u8>> {
+        if indices.len() < MIN_TERMS || !indices.iter().all(|&i| ROWS[i].get().is_some()) {
+            return None;
+        }
+        Some(sum(base, indices, values, 1).to_bytes().to_vec())
+    }
+
     pub(crate) fn opening(
         base: &[G1Affine],
         indices: &[usize],
         coeff: &[Fr],
         unit: G1Affine,
         y: Fr,
+        concurrent: usize,
     ) -> Result<Vec<u8>> {
         require(indices.len() == coeff.len(), "MSM length")?;
-        let chunk = indices.len().div_ceil(rayon::current_num_threads()).max(8);
         let (terms, unit_term) = rayon::join(
-            || {
-                indices
-                    .par_chunks(chunk)
-                    .zip(coeff.par_chunks(chunk))
-                    .map(|(idx, v)| partial(base, idx, v))
-                    .reduce_with(|a, b| a.add_or_dbl(&b))
-                    .unwrap_or_else(FsG1::zero)
-            },
+            || sum(base, indices, coeff, concurrent),
             || {
                 FsG1Affine(unit)
                     .to_proj()

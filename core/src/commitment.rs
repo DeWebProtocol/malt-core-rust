@@ -81,7 +81,7 @@ impl Profile {
             root.len() == self.width() && cells.len() <= self.slots() && i < cells.len(),
             "invalid opening",
         )?;
-        Evaluations::new(self, cells).open(root, &cells[i], i)
+        Evaluations::new(self, cells).open(root, &cells[i], i, 1)
     }
     pub fn prove(self, root: &[u8], cells: &[Vec<u8>], i: usize) -> Result<Vec<u8>> {
         let proof = self.open(root, cells, i)?;
@@ -107,7 +107,7 @@ impl Profile {
                 let mut data = (indices.len() as u32).to_be_bytes().to_vec();
                 let prepared = Evaluations::new(self, cells);
                 for &i in indices {
-                    data.extend(prepared.open(root, &cells[i], i)?)
+                    data.extend(prepared.open(root, &cells[i], i, 1)?)
                 }
                 data
             }
@@ -158,9 +158,9 @@ impl Evaluations {
             Ipa256 => Self::Ipa(ipa::vector(cells)),
         }
     }
-    fn open(&self, root: &[u8], cell: &[u8], i: usize) -> Result<Vec<u8>> {
+    fn open(&self, root: &[u8], cell: &[u8], i: usize, concurrent: usize) -> Result<Vec<u8>> {
         match self {
-            Self::Kzg(values) => Kzg4096.expand(i, cell, &kzg::open(values, i)?),
+            Self::Kzg(values) => Kzg4096.expand(i, cell, &kzg::open(values, i, concurrent)?),
             Self::Ipa(values) => Ipa256.expand(i, cell, &ipa::open(root, values, i)?),
         }
     }
@@ -180,7 +180,11 @@ impl Prepared {
         self.cells.get(i).map(Vec::as_slice).ok_or("opening index")
     }
     pub fn open(&self, i: usize) -> Result<Vec<u8>> {
-        self.evaluations.open(&self.root, self.cell(i)?, i)
+        self.open_concurrent(i, 1)
+    }
+    pub(crate) fn open_concurrent(&self, i: usize, concurrent: usize) -> Result<Vec<u8>> {
+        self.evaluations
+            .open(&self.root, self.cell(i)?, i, concurrent)
     }
     /// Offload just the KZG quotient commitment, then check the returned opening locally.
     pub fn prove_with(&self, computer: &dyn OpeningComputer, i: usize) -> Result<Vec<u8>> {

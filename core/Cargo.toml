@@ -9,6 +9,7 @@ default = ["native-kzg", "prover-precompute"]
 prover-precompute = []
 native-kzg = ["dep:blst", "dep:kzg", "dep:rust-kzg-blst"]
 ipa-precompute = []
+native-asm = ["ark-ff/asm"]
 
 [dependencies]
 ark-bls12-381.workspace = true

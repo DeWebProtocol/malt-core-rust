@@ -63,15 +63,24 @@ fn bases() -> Result<&'static [G1Affine]> {
 }
 pub(crate) fn commit(cells: &[Vec<u8>]) -> Result<Vec<u8>> {
     let base = bases()?;
-    let (b, s): (Vec<_>, Vec<_>) = cells
+    let (indices, s): (Vec<_>, Vec<_>) = cells
         .iter()
         .enumerate()
         .filter(|(_, c)| !c.is_empty())
-        .map(|(i, c)| (base[i], scalar(c)))
+        .map(|(i, c)| (i, scalar(c)))
         .unzip();
+    #[cfg(all(
+        feature = "native-kzg",
+        feature = "prover-precompute",
+        not(target_family = "wasm")
+    ))]
+    if let Some(commitment) = backend::precomputed::warm_commit(base, &indices, &s) {
+        return Ok(commitment);
+    }
+    let b: Vec<_> = indices.into_iter().map(|i| base[i]).collect();
     msm(&b, &s)
 }
-pub(crate) fn open(values: &[Fr], i: usize) -> Result<Vec<u8>> {
+pub(crate) fn open(values: &[Fr], i: usize, _concurrent: usize) -> Result<Vec<u8>> {
     static UNITS: OnceLock<Result<Vec<G1Affine>>> = OnceLock::new();
     let units = UNITS
         .get_or_init(|| {
@@ -102,8 +111,15 @@ pub(crate) fn open(values: &[Fr], i: usize) -> Result<Vec<u8>> {
         feature = "prover-precompute",
         not(target_family = "wasm")
     ))]
-    if indices.len() >= 24 {
-        return backend::precomputed::opening(base, &indices, &coeff, units[i], values[i]);
+    if indices.len() >= backend::precomputed::MIN_TERMS {
+        return backend::precomputed::opening(
+            base,
+            &indices,
+            &coeff,
+            units[i],
+            values[i],
+            _concurrent,
+        );
     }
     let mut b: Vec<_> = indices.into_iter().map(|j| base[j]).collect();
     b.push(units[i]);
@@ -141,7 +157,15 @@ fn shifted_basis_matches_full_width_msm() -> Result<()> {
         values[2] = Fr::ONE;
         let unit = base[17];
         let y = -Fr::ONE;
-        let proof = backend::precomputed::opening(base, &indices, &values, unit, y)?;
+        let proof = backend::precomputed::opening(base, &indices, &values, unit, y, 1)?;
+        assert_eq!(
+            backend::precomputed::warm_commit(base, &indices, &values),
+            Some(msm(&points, &values)?)
+        );
+        assert_eq!(
+            proof,
+            backend::precomputed::opening(base, &indices, &values, unit, y, 2)?
+        );
         points.push(unit);
         values.push(y);
         assert_eq!(proof, msm(&points, &values)?);

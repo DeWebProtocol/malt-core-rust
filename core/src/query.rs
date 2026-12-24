@@ -297,11 +297,19 @@ impl Work {
             }
             break terminal(d, label, key, depth, h, count, c)?;
         };
+        // A List root can need both metadata and a data opening. Once
+        // metadata is cached, the remaining opening gets the full pool.
+        let paired = d.layout == Layout::List
+            && jobs.len() >= 2
+            && jobs[..2]
+                .iter()
+                .all(|(key, _, _)| !self.proofs.contains_key(key));
         let openings = parallel::map(jobs.len(), |j| {
             let key = &jobs[j].0;
             match self.proofs.get(key) {
                 Some(v) => Ok(v.clone()),
-                None => self.prepared[&key.0].open(key.1),
+                None => self.prepared[&key.0]
+                    .open_concurrent(key.1, if paired && j < 2 { 2 } else { 1 }),
             }
         });
         for ((key, depth, metadata), opening) in jobs.into_iter().zip(openings) {
@@ -323,6 +331,33 @@ impl Work {
 }
 pub fn prove(root: &Cid, label: &[u8], src: &dyn Lookup) -> Result<Binding> {
     Work::default().prove(root, label, src)
+}
+
+/// Prove an ordered batch of labels against one root and storage snapshot.
+/// Results include duplicates and absences. Each binding can be verified
+/// independently. Prepared nodes and openings are dropped after this call.
+///
+/// The batch shares the materialization and expanded proof limits used by
+/// range queries. Invalid labels or unavailable nodes fail the whole batch.
+pub fn prove_many(
+    root: &Cid,
+    labels: &[impl AsRef<[u8]>],
+    src: &dyn Lookup,
+) -> Result<Vec<Binding>> {
+    require(
+        !labels.is_empty() && labels.len() <= MAX_RANGE as usize,
+        "invalid binding count",
+    )?;
+    let mut work = Work::default();
+    let mut budget = Budget::default();
+    labels
+        .iter()
+        .map(|label| {
+            let binding = work.prove(root, label.as_ref(), src)?;
+            budget.charge(&binding)?;
+            Ok(binding)
+        })
+        .collect()
 }
 
 impl Binding {

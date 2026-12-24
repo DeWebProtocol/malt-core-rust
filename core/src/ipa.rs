@@ -76,7 +76,14 @@ pub(crate) fn vector(cells: &[Vec<u8>]) -> Vec<Fr> {
     a
 }
 fn msm(g: &[Point], a: &[Fr]) -> Group {
-    Group::msm_unchecked(g, a)
+    // Avoid scheduling a full MSM for an empty or tiny sparse side.
+    debug_assert_eq!(g.len(), a.len());
+    match a.len() {
+        0 => Group::zero(),
+        1 => g[0] * a[0],
+        2 => g[0] * a[0] + g[1] * a[1],
+        _ => Group::msm_unchecked(g, a),
+    }
 }
 fn dot(a: &[Fr], b: &[Fr]) -> Fr {
     a.iter().zip(b).map(|(x, y)| *x * y).sum()
@@ -97,7 +104,32 @@ fn fixed_table(
         return table;
     }
     // Building a table schedules Rayon work. Keep it outside the lock.
-    let table = BatchMulPreprocessing::new(bases[i].into(), 1);
+    // Generate the same rows as arkworks, but normalize the whole table
+    // together. The next row starts at width times the current base.
+    let window = BatchMulPreprocessing::<Group>::compute_window_size(1);
+    let max_scalar_size = Fr::MODULUS_BIT_SIZE as usize;
+    let width = 1usize << window;
+    let n = max_scalar_size.div_ceil(window);
+    let mut rows = Vec::with_capacity(n * width);
+    let mut outer = Group::from(bases[i]);
+    for j in 0..n {
+        let mut mul = Group::zero();
+        let used = 1usize << window.min(max_scalar_size - j * window);
+        for _ in 0..used {
+            rows.push(mul);
+            mul += outer;
+        }
+        rows.resize((j + 1) * width, Group::zero());
+        outer = mul;
+    }
+    let table = BatchMulPreprocessing {
+        window,
+        max_scalar_size,
+        table: Group::normalize_batch(&rows)
+            .chunks_exact(width)
+            .map(|r| r.to_vec())
+            .collect(),
+    };
     TABLES[i].get_or_init(|| table)
 }
 
@@ -305,17 +337,19 @@ fn check_ipa(mut tr: Transcript, c: Point, t: Fr, y: Fr, w: &[u8]) -> Result<()>
     let bases = bases()?;
     let (got, terms) = parallel::join(
         || msm(bases, &fold) * a + q * (a * dot(&fold, &coefficients(t))),
-        || {
-            parallel::map(rounds.len(), |i| -> Result<Group> {
-                let (l, r, x, inv) = rounds[i];
-                Ok(decode(l)? * x + decode(r)? * inv)
-            })
+        || -> Result<Group> {
+            // Decode every point as before, then evaluate the round terms
+            // together instead of running sixteen separate multiplications.
+            let mut pts = Vec::with_capacity(16);
+            let mut scalars = Vec::with_capacity(16);
+            for (l, r, x, inv) in rounds {
+                pts.extend([decode(l)?, decode(r)?]);
+                scalars.extend([x, inv]);
+            }
+            Ok(msm(&pts, &scalars))
         },
     );
-    let mut expected = c + q * y;
-    for term in terms {
-        expected += term?;
-    }
+    let expected = c + q * y + terms?;
     require(
         encode(got.into_affine()) == encode(expected.into_affine()),
         "invalid IPA proof",
@@ -433,5 +467,34 @@ fn fixed_folds_match_direct_banderwagon_encoding() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn tiny_sides_match_variable_base_msm() -> Result<()> {
+    let bases = bases()?;
+    for values in [[Fr::zero(), Fr::ONE], [-Fr::ONE, scalar(b"second")]] {
+        for n in 0..=2 {
+            assert_eq!(
+                msm(&bases[..n], &values[..n]),
+                Group::msm_unchecked(&bases[..n], &values[..n])
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    feature = "ipa-precompute",
+    all(feature = "prover-precompute", not(target_family = "wasm"))
+))]
+#[test]
+fn normalized_rows_match_arkworks() -> Result<()> {
+    let bases = bases()?;
+    let actual = fixed_table(bases, 255);
+    let expected = ark_ec::scalar_mul::BatchMulPreprocessing::<Group>::new(bases[255].into(), 1);
+    assert_eq!(actual.window, expected.window);
+    assert_eq!(actual.max_scalar_size, expected.max_scalar_size);
+    assert_eq!(actual.table, expected.table);
     Ok(())
 }

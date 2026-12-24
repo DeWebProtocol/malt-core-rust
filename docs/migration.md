@@ -54,9 +54,16 @@ per-tree materialization budget.
   least 24 Lagrange terms, including the diagonal term. Each of the 4,096
   slots initializes independently. At most 4,096 × 29 × 96 bytes (10.875
   MiB) of affine points are retained. The unit opening is evaluated
-  separately. Smaller openings use full-width scalars.
+  separately. Smaller openings use full-width scalars. A commitment
+  reuses the shifted bases only if every required row is already present
+  and there are at least 24 terms. Committing never initializes a row.
+  Concurrent metadata and data openings for the same List root use
+  larger work chunks when the pool divides evenly between them.
 * IPA reuses arkworks tables for the first two basis folds. A prover
   touches 192 of the 256 bases, retaining about 8 MiB of affine points.
+  Each table is normalized in one batch. Empty, singleton and two-term
+  sums bypass the general MSM scheduler. Verification groups the decoded
+  round terms into a single MSM after deriving the transcript challenges.
   The optional `ipa-precompute` sparse writer shares the tables and can
   populate the remaining slots. These estimates exclude allocation
   overhead and temporary work buffers.
@@ -71,6 +78,14 @@ Proof generation reads the requested path on the caller thread before
 opening its vectors. Verification checks the route and then authenticates
 the requested openings, including List bounds. Parallel scheduling leaves
 the IPA transcript and the serialized opening order unchanged.
+
+The Rust `query::prove_many` helper shares prepared vectors and openings
+only within one call, including the List metadata proof. It accepts one
+root and one lookup snapshot. Each result is an ordinary `Binding` with
+its own evidence. Repeated results are charged individually against the
+expanded proof budget. The helper introduces no wire format or host
+operation. The caller must still verify every binding against the
+requested root and label.
 
 ## Consumer boundaries
 

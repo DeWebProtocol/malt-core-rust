@@ -25,7 +25,7 @@ malt-core = { path = "../malt-core-rust/core" }
 | Commit and open vectors | `Profile::{commit,replace,prepare,prove,verify,batch_prove,batch_verify}` |
 | Build, load and recover one tree | `tree::{State,Lookup,Updater,Nodes,snapshot}`, `encoded::Encoded` |
 | Edit Maps and Lists directly from a Root and a node store | `tree::{apply,append,truncate,set_payload}` |
-| Resolve paths, prove presence, absence and ranges | `query::{Request,execute,execute_with_roots,verify,read_metadata,RangeVerifier}` |
+| Resolve paths, prove presence, absence and ranges | `query::{Request,prove,prove_many,execute,execute_with_roots,verify,read_metadata,RangeVerifier}` |
 | Transfer and verify evidence | `wire::{encode,decode,verify}`, `hybrid::{Policy,prove,verify}` |
 | Retain branches, export and import candidates | `writer::{Writer,Session,Delta,Candidate,Batch,Receipt}` |
 | Commit objects and collect changes in dependency order | `object::{Graph,GraphDelta}` |
@@ -74,6 +74,23 @@ CIDv1 text defaults to lowercase unpadded Base32. CIDv0 retains its
 supported by the target Go Core revision. Canonical Root fields still
 require their exact text representation.
 
+## Reading several labels
+
+For independent proofs against the same root, pass up to 65,536 labels
+from a single storage snapshot to `query::prove_many`. The batch must be
+nonempty. Results preserve order, duplicates and absences. A failed lookup
+or an invalid label fails the whole call. The batch uses the same node
+and expanded evidence budgets as a range query. For a contiguous List
+interval, `Request::range` already shares work across the interval.
+
+```rust
+let labels = [b"report.txt".as_slice(), b"index.txt".as_slice()];
+let bindings = query::prove_many(writer.root(), &labels, writer.nodes())?;
+for (label, binding) in labels.iter().zip(bindings) {
+    binding.verify(writer.root(), label)?;
+}
+```
+
 ## Integration
 
 The [native and WASM bindings](bindings/README.md) expose the same byte
@@ -102,6 +119,19 @@ Rust clients, set `default-features = false, features = ["native-kzg"]`
 on the `malt-core` dependency to retain BLST without the prover tables.
 WebAssembly skips these tables. See [migration notes](docs/migration.md)
 for memory bounds and feature interactions.
+
+For a deployment restricted to the build CPU, enable the optional
+`native-asm` feature on `malt-core` or `malt-host`. It enables the
+arkworks assembly feature. On x86-64, the accelerated Montgomery path
+requires BMI2 and ADX at compile time. For example, run the following
+on the target machine.
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo build --release --locked -p malt-core --features native-asm
+```
+
+Keep the default CPU target for binaries distributed across machines.
+The example enables all CPU instructions detected on the build host.
 
 ## Checks
 
