@@ -1,0 +1,17 @@
+[package]
+name = "malt-host"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+wasm-kzg-precompute = ["malt-core/wasm-kzg-precompute"]
+ipa-precompute = ["malt-core/ipa-precompute"]
+native-asm = ["malt-core/native-asm"]
+
+[dependencies]
+malt-core = { path = "../core" }
+serde_json = "1"

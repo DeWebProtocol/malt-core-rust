@@ -1,0 +1,63 @@
+name: Rust Core
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: 4
+      RAYON_NUM_THREADS: 4
+      RUST_TEST_THREADS: 4
+    steps:
+      - name: Check out the exact SHA-256 event revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags --depth=1 origin "$GITHUB_REF"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: |
+          rustup toolchain install 1.92.0 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+          rustup override set 1.92.0
+      - run: cargo fmt -p malt-core -p malt-host -p malt-cuda --check
+      - name: Exercise the Rust writer with pinned malt-ts in Chrome
+        timeout-minutes: 15
+        env:
+          MALT_TS_REV: d0520355a1f1903ec08b22ff6b62e88e7418d6de
+          GOWORK: 'off'
+        run: |
+          ts="$RUNNER_TEMP/malt-ts"
+          git init --object-format=sha1 "$ts"
+          git -C "$ts" fetch --no-tags --depth=1 https://github.com/DeWebProtocol/malt-ts.git "$MALT_TS_REV"
+          test "$(git -C "$ts" rev-parse FETCH_HEAD)" = "$MALT_TS_REV"
+          git -C "$ts" checkout --detach FETCH_HEAD
+          node "$ts/scripts/build-rust-kzg.mjs" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/rust-writer"
+          CHROME="$(command -v google-chrome)" node "$ts/scripts/test-rust-kzg.mjs" "$RUNNER_TEMP/rust-writer"
+      - run: cargo clippy --locked -p malt-core -p malt-host -p malt-cuda --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --release
+      - run: cargo test --locked --release -p malt-cuda
+      - run: cargo test --locked --release -p malt-core --features ipa-precompute --test profiles --test incremental --test conformance --test parallel
+      - run: cargo test --locked --release -p malt-core --no-default-features --test profiles --test conformance --test parallel
+      - run: cargo check --locked -p malt-core --no-default-features --features ipa-compact
+      - run: cargo check --locked -p malt-core --no-default-features --features kzg-precompute
+      - run: cargo build --locked --release --target wasm32-unknown-unknown -p malt-core --example conformance
+      - run: node --test tests/core-wasm.mjs
+      - run: cargo build --locked --release --target wasm32-unknown-unknown -p malt-core -p malt-host --lib --example conformance --features wasm-kzg-precompute
+      - run: MALT_TEST_WASM_PRECOMPUTE=1 node --test tests/core-wasm.mjs
+      - run: MALT_TEST_WASM_PRECOMPUTE=1 node bindings/tests/abi.mjs
+      - run: bindings/tests/run.sh
+      - run: GOWORK=off go run -p=6 ./bindings/tests/consumer.go
+      - run: cargo build --locked --release --target wasm32-unknown-unknown -p malt-reference-kzg-wasm -p malt-reference-prooflist-wasm
+      - run: node --test tests/wasm.mjs
