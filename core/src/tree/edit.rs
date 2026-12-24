@@ -125,17 +125,29 @@ impl<'a> Edit<'a> {
         Ok(cells)
     }
 
-    fn stage(&mut self, cells: Cells) -> Result<NodeRef> {
+    fn stage(&mut self, cells: Cells, previous: Option<&NodeRef>) -> Result<NodeRef> {
         check_cells(&self.root, &cells, &mut self.writes)?;
         let r = NodeRef {
-            commitment: self.d.vc_profile.commit(&cells)?,
+            commitment: match previous.and_then(|r| {
+                self.loaded
+                    .0
+                    .get(r)
+                    .or_else(|| self.pending.0.get(r))
+                    .map(|v| (r, v))
+            }) {
+                Some((r, prior)) => {
+                    r.profile
+                        .recommit(&r.commitment, prior.iter(), cells.iter())?
+                }
+                None => self.d.vc_profile.commit(&cells)?,
+            },
             ..self.root
         };
         self.pending.put_node(r.clone(), Arc::new(cells))?;
         Ok(r)
     }
 
-    fn link(&mut self, cells: Cells) -> Result<Vec<u8>> {
+    fn link(&mut self, cells: Cells, previous: Option<&NodeRef>) -> Result<Vec<u8>> {
         let mut live = cells.iter().filter(|v| !v.is_empty());
         let Some(one) = live.next() else {
             return Ok(vec![]);
@@ -144,12 +156,12 @@ impl<'a> Edit<'a> {
             return Ok(one.clone());
         }
         let mut cell = vec![2];
-        cell.extend(self.stage(cells)?.commitment);
+        cell.extend(self.stage(cells, previous)?.commitment);
         Ok(cell)
     }
 
     fn finish(mut self, cells: Cells, out: &mut dyn Updater) -> Result<Cid> {
-        let r = self.stage(cells)?;
+        let r = self.stage(cells, Some(&self.root.clone()))?;
         let next = self.d.root(&r.commitment)?;
         self.flush(&r, out)?;
         Ok(next)
@@ -176,13 +188,17 @@ impl<'a> Edit<'a> {
         let mut cells = self.load(r)?.as_ref().clone();
         while let Some(&(key, _)) = changes.first() {
             let i = slot(key, p, depth, 0)?;
-            let n = changes.partition_point(|&(k, _)| slot(k, p, depth, 0) == Ok(i));
+            let n = 1 + changes[1..]
+                .iter()
+                .take_while(|&&(k, _)| slot(k, p, depth, 0) == Ok(i))
+                .count();
             let (group, rest) = changes.split_at(n);
             changes = rest;
             let old = &cells[i];
             cells[i] = if old.first() == Some(&2) {
-                let child = self.map(&r.child(old)?, depth + 1, group)?;
-                self.link(child)?
+                let prior = r.child(old)?;
+                let child = self.map(&prior, depth + 1, group)?;
+                self.link(child, Some(&prior))?
             } else {
                 self.map_leaf(old, depth, group)?
             };
@@ -299,7 +315,7 @@ impl<'a> Edit<'a> {
         let target = Page::root(count, p);
         while page.shift < target.shift {
             let mut parent = vec![vec![]; p.slots()];
-            parent[0] = self.link(cells)?;
+            parent[0] = self.link(cells, None)?;
             cells = parent;
             page.shift += p.bits();
         }
@@ -376,7 +392,12 @@ impl<'a> Edit<'a> {
                     self.page(cell, pos, old, true)?.as_ref().clone()
                 };
                 self.patch_list(pos, &mut child, old, count, group)?;
-                *cell = self.link(child)?;
+                let prior = if cell.is_empty() {
+                    None
+                } else {
+                    Some(self.root.child(cell)?)
+                };
+                *cell = self.link(child, prior.as_ref())?;
             }
         }
         require(changes.is_empty(), "change outside List extent")

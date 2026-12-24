@@ -59,6 +59,11 @@ per-tree materialization budget.
   and there are at least 24 terms. Committing never initializes a row.
   Concurrent metadata and data openings for the same List root use
   larger work chunks when the pool divides evenly between them.
+  Each worker may retain a contiguous scratch buffer of public points
+  for up to 1,024 rows (about 2.72 MiB). Larger buffers and coefficient
+  bytes are temporary. Prepared vectors track occupied slots once.
+  Independently of prover tables, native BLST verification lazily stores
+  up to 4,096 public slot factors derived from the checked verifier key.
 * IPA reuses arkworks tables for the first two basis folds. A prover
   touches 192 of the 256 bases, retaining about 8 MiB of affine points.
   Each table is normalized in one batch. Empty, singleton and two-term
@@ -85,7 +90,11 @@ root and one lookup snapshot. Each result is an ordinary `Binding` with
 its own evidence. Repeated results are charged individually against the
 expanded proof budget. The helper introduces no wire format or host
 operation. The caller must still verify every binding against the
-requested root and label.
+requested root and label. Use `query::verify_many` to verify all results
+in label order. Batch and range checks reuse exact verified openings with
+a bounded cache of up to 256 entries per call or range verifier. Cells
+larger than 1 KiB bypass the cache. Proof budgets include cache hits.
+The cache does not carry over to an unrelated request.
 
 ## Consumer boundaries
 
@@ -107,7 +116,13 @@ requested root and label.
   use the Rust SDK's storage traits directly. The byte host keeps its
   retained-writer interface.
 * Writers retain persistent ordered bindings and a reference-counted index
-  of immutable vectors. Delta application and append copy changed paths.
+  of immutable vectors. Updates copy affected 32-slot blocks along
+  changed paths and share the others. Lookup materializes a flat view
+  on demand, which can remain resident alongside a retained vector.
+  For up to eight changed slots on an existing validated vector, both
+  commitment backends apply the scalar differences to the old commitment.
+  Larger changes use a full commitment. Storage edits still recompute
+  and check every loaded source commitment before deriving a candidate.
   Truncation visits removed bindings. Height changes move List metadata
   between root levels. Complete state replacement still compares all
   bindings. Export and the first state projection materialize a full view.

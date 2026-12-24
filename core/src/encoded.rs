@@ -13,8 +13,11 @@ pub fn path(raw: &str) -> Result<String> {
     require(!value.is_empty(), "empty ArcSet path")?;
     Ok(value)
 }
+fn prefix(r: &NodeRef) -> Result<String> {
+    Ok(format!("{PREFIX}{}/", hex::encode(r.bytes()?)))
+}
 pub fn paths(r: &NodeRef) -> Result<Vec<String>> {
-    let prefix = format!("{PREFIX}{}/", hex::encode(r.bytes()?));
+    let prefix = prefix(r)?;
     let mut out = vec![format!("{prefix}width")];
     out.extend((0..r.profile.slots()).map(|i| format!("{prefix}slots/{i}")));
     Ok(out)
@@ -26,8 +29,24 @@ pub fn match_paths(keys: &[String]) -> Result<NodeRef> {
         .and_then(|s| s.strip_suffix("/width"))
         .ok_or("missing width key")?;
     let r = NodeRef::from_bytes(&hex::decode(raw).map_err(|_| "invalid node key")?)?;
-    require(paths(&r)? == keys, "incorrect node paths")?;
+    let prefix = prefix(&r)?;
+    require(
+        keys.len() == r.profile.slots() + 1
+            && keys[0].strip_prefix(&prefix) == Some("width")
+            && keys[1..]
+                .iter()
+                .enumerate()
+                .all(|(i, k)| slot_index(k, &prefix) == Some(i)),
+        "incorrect node paths",
+    )?;
     Ok(r)
+}
+fn slot_index(key: &str, prefix: &str) -> Option<usize> {
+    let digits = key.strip_prefix(prefix)?.strip_prefix("slots/")?;
+    if digits.len() > 1 && digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 fn carrier(bytes: &[u8]) -> Result<Cid> {
     let mut raw = vec![1, 0x55, 0];
@@ -59,6 +78,11 @@ fn width(r: &NodeRef) -> Vec<u8> {
 }
 pub trait ArcLookup {
     fn batch_get(&self, scope: &str, keys: &[String]) -> Result<ArcSet>;
+    /// Stores with a node or prefix index can return the complete sparse
+    /// node in one snapshot without enumerating all possible slot keys.
+    fn get_node_arcs(&self, scope: &str, node: &NodeRef) -> Result<ArcSet> {
+        self.batch_get(scope, &paths(node)?)
+    }
 }
 pub trait ArcUpdater {
     fn update_node(&mut self, scope: &str, id: Cid, values: ArcSet) -> Result<()>;
@@ -69,23 +93,23 @@ pub struct Encoded<T> {
 }
 impl<T: ArcLookup> Lookup for Encoded<T> {
     fn get_node(&self, r: &NodeRef) -> Result<Arc<Cells>> {
-        let keys = paths(r)?;
-        let mut values = self.store.batch_get(&self.scope, &keys)?;
+        let prefix = prefix(r)?;
+        let mut values = self.store.get_node_arcs(&self.scope, r)?;
         require(
-            values.remove(&keys[0]) == Some(carrier(&width(r))?),
+            values.remove(&format!("{prefix}width")) == Some(carrier(&width(r))?),
             "missing vector width",
         )?;
         let mut cells = vec![vec![]; r.profile.slots()];
         let mut left = MAX_BYTES - 24 * cells.len();
-        for (i, key) in keys[1..].iter().enumerate() {
-            if let Some(cid) = values.remove(key) {
-                let raw = extract(&cid)?;
-                require(!raw.is_empty(), "explicit empty cell")?;
-                left = left.checked_sub(raw.len()).ok_or("vector budget")?;
-                cells[i] = raw.to_vec()
-            }
+        for (key, cid) in values {
+            let i = slot_index(&key, &prefix)
+                .filter(|&i| i < cells.len())
+                .ok_or("unexpected ArcSet keys")?;
+            let raw = extract(&cid)?;
+            require(!raw.is_empty(), "explicit empty cell")?;
+            left = left.checked_sub(raw.len()).ok_or("vector budget")?;
+            cells[i] = raw.to_vec();
         }
-        require(values.is_empty(), "unexpected ArcSet keys")?;
         check_cells(r, &cells, &mut MAX_BYTES.clone())?;
         Ok(Arc::new(cells))
     }
@@ -93,11 +117,11 @@ impl<T: ArcLookup> Lookup for Encoded<T> {
 impl<T: ArcUpdater> Updater for Encoded<T> {
     fn put_node(&mut self, r: NodeRef, cells: Arc<Cells>) -> Result<()> {
         check_cells(&r, &cells, &mut MAX_BYTES.clone())?;
-        let mut keys = paths(&r)?.into_iter();
-        let mut values = ArcSet::from([(keys.next().unwrap(), carrier(&width(&r))?)]);
-        for (key, cell) in keys.zip(cells.iter()) {
+        let prefix = prefix(&r)?;
+        let mut values = ArcSet::from([(format!("{prefix}width"), carrier(&width(&r))?)]);
+        for (i, cell) in cells.iter().enumerate() {
             if !cell.is_empty() {
-                values.insert(key, carrier(cell)?);
+                values.insert(format!("{prefix}slots/{i}"), carrier(cell)?);
             }
         }
         self.store.update_node(&self.scope, identity(&r)?, values)

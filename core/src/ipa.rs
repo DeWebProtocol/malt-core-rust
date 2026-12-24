@@ -100,53 +100,77 @@ fn fixed_table(
 ) -> &'static ark_ec::scalar_mul::BatchMulPreprocessing<Group> {
     use ark_ec::scalar_mul::BatchMulPreprocessing;
     static TABLES: [OnceLock<BatchMulPreprocessing<Group>>; 256] = [const { OnceLock::new() }; 256];
-    if let Some(table) = TABLES[i].get() {
-        return table;
-    }
-    // Building a table schedules Rayon work. Keep it outside the lock.
-    // Generate the same rows as arkworks, but normalize the whole table
-    // together. The next row starts at width times the current base.
-    let window = BatchMulPreprocessing::<Group>::compute_window_size(1);
-    let max_scalar_size = Fr::MODULUS_BIT_SIZE as usize;
-    let width = 1usize << window;
-    let n = max_scalar_size.div_ceil(window);
-    let mut rows = Vec::with_capacity(n * width);
-    let mut outer = Group::from(bases[i]);
-    for j in 0..n {
-        let mut mul = Group::zero();
-        let used = 1usize << window.min(max_scalar_size - j * window);
-        for _ in 0..used {
-            rows.push(mul);
-            mul += outer;
+    // No Rayon work inside this initializer. In particular a nested
+    // parallel normalization could re-enter a slot which is still locked.
+    TABLES[i].get_or_init(|| {
+        // Generate the same rows as arkworks, but normalize the whole table
+        // together. The next row starts at width times the current base.
+        let window = BatchMulPreprocessing::<Group>::compute_window_size(1);
+        let max_scalar_size = Fr::MODULUS_BIT_SIZE as usize;
+        let width = 1usize << window;
+        let n = max_scalar_size.div_ceil(window);
+        let mut rows = Vec::with_capacity(n * width);
+        let mut outer = Group::from(bases[i]);
+        for j in 0..n {
+            let mut mul = Group::zero();
+            let used = 1usize << window.min(max_scalar_size - j * window);
+            for _ in 0..used {
+                rows.push(mul);
+                mul += outer;
+            }
+            rows.resize((j + 1) * width, Group::zero());
+            outer = mul;
         }
-        rows.resize((j + 1) * width, Group::zero());
-        outer = mul;
-    }
-    let table = BatchMulPreprocessing {
-        window,
-        max_scalar_size,
-        table: Group::normalize_batch(&rows)
-            .chunks_exact(width)
-            .map(|r| r.to_vec())
-            .collect(),
-    };
-    TABLES[i].get_or_init(|| table)
+        // Serial batch normalization of the public points. The outer
+        // fold already parallelizes across slots. Valid extended Edwards
+        // points, including the identity, always have nonzero Z.
+        let mut product = Fq::ONE;
+        let mut prefix = Vec::with_capacity(rows.len());
+        for p in &rows {
+            prefix.push(product);
+            product *= p.z;
+        }
+        let mut inverse = product
+            .inverse()
+            .expect("nonzero public projective coordinates");
+        let mut table = vec![vec![Point::default(); width]; n];
+        for (i, p) in rows.into_iter().enumerate().rev() {
+            let z = prefix[i] * inverse;
+            inverse *= p.z;
+            table[i / width][i % width] = Point::new_unchecked(p.x * z, p.y * z);
+        }
+        BatchMulPreprocessing {
+            window,
+            max_scalar_size,
+            table,
+        }
+    })
 }
 
-pub(crate) fn commit(cells: &[Vec<u8>]) -> Result<Vec<u8>> {
+pub(crate) fn update(root: &[u8], changes: &[(usize, &[u8], &[u8])]) -> Result<Vec<u8>> {
+    let bases = bases()?;
+    let (points, deltas): (Vec<_>, Vec<_>) = changes
+        .iter()
+        .map(|&(i, old, new)| (bases[i], scalar(new) - scalar(old)))
+        .unzip();
+    Ok(encode(
+        (decode(root)? + msm(&points, &deltas)).into_affine(),
+    ))
+}
+
+pub(crate) fn commit<'a>(cells: impl Iterator<Item = &'a Vec<u8>> + Clone) -> Result<Vec<u8>> {
     let bases = bases()?;
     // Lazy fixed-base tables are opt-in for repeated sparse writer workloads.
     // Keep the dense variable-base MSM and all verifier paths independent.
     #[cfg(feature = "ipa-precompute")]
-    if cells.iter().filter(|c| !c.is_empty()).take(9).count() <= 8 {
+    if cells.clone().filter(|c| !c.is_empty()).take(9).count() <= 8 {
         let mut sum = Group::zero();
-        for (i, c) in cells.iter().enumerate().filter(|(_, c)| !c.is_empty()) {
+        for (i, c) in cells.enumerate().filter(|(_, c)| !c.is_empty()) {
             sum += fixed_table(bases, i).batch_mul(&[scalar(c)])[0];
         }
         return Ok(encode(sum.into_affine()));
     }
     let (points, scalars): (Vec<_>, Vec<_>) = cells
-        .iter()
         .enumerate()
         .filter(|(_, c)| !c.is_empty())
         .map(|(i, c)| (bases[i], scalar(c)))
@@ -188,14 +212,19 @@ impl Transcript {
 fn index(i: usize) -> Fr {
     Fr::from(i as u64)
 }
-fn weights() -> Vec<Fr> {
-    let mut factorial = vec![Fr::ONE; 256];
-    for i in 1..256 {
-        factorial[i] = factorial[i - 1] * index(i)
-    }
-    (0..256)
-        .map(|i| factorial[i] * factorial[255 - i] * if i % 2 == 0 { -Fr::ONE } else { Fr::ONE })
-        .collect()
+fn weights() -> &'static [Fr] {
+    static WEIGHTS: OnceLock<Vec<Fr>> = OnceLock::new();
+    WEIGHTS.get_or_init(|| {
+        let mut factorial = vec![Fr::ONE; 256];
+        for i in 1..256 {
+            factorial[i] = factorial[i - 1] * index(i)
+        }
+        (0..256)
+            .map(|i| {
+                factorial[i] * factorial[255 - i] * if i % 2 == 0 { -Fr::ONE } else { Fr::ONE }
+            })
+            .collect()
+    })
 }
 fn coefficients(t: Fr) -> Vec<Fr> {
     let mut b: Vec<_> = (0..256).map(|i| t - index(i)).collect();
@@ -215,15 +244,23 @@ fn coefficients(t: Fr) -> Vec<Fr> {
     b
 }
 // Include the inner product term in the same MSM as the vector.
-fn side(g: &[Point], a: &[Fr], q: Point, v: Fr) -> Vec<u8> {
-    let (points, scalars): (Vec<_>, Vec<_>) = g
-        .iter()
-        .copied()
-        .zip(a.iter().copied())
-        .chain([(q, v)])
-        .filter(|(_, s)| !s.is_zero())
-        .unzip();
-    encode(msm(&points, &scalars).into_affine())
+#[derive(Default)]
+struct Side {
+    points: Vec<Point>,
+    scalars: Vec<Fr>,
+}
+impl Side {
+    fn evaluate(&mut self, g: &[Point], a: &[Fr], q: Point, v: Fr) -> Vec<u8> {
+        self.points.clear();
+        self.scalars.clear();
+        for (&p, &s) in g.iter().zip(a).chain([(&q, &v)]) {
+            if !s.is_zero() {
+                self.points.push(p);
+                self.scalars.push(s);
+            }
+        }
+        encode(msm(&self.points, &self.scalars).into_affine())
+    }
 }
 
 // Evaluate a common scalar against a range of public bases. Each digit
@@ -288,30 +325,35 @@ fn prove_ipa(mut tr: Transcript, c: Point, t: Fr, mut a: Vec<Fr>) -> Result<Vec<
     let q = tr.start(c, t, dot(&a, &b)).into_affine();
     let original = bases()?;
     let mut first = Fr::ONE;
-    let mut g = original.to_vec();
-    let mut left = Vec::new();
-    let mut right = Vec::new();
+    let mut g = std::borrow::Cow::Borrowed(original);
+    let (mut lhs, mut rhs) = (Side::default(), Side::default());
+    let mut left = Vec::with_capacity(544);
+    let mut right = Vec::with_capacity(256);
     while a.len() > 1 {
         let n = a.len() / 2;
         let (al, ar) = a.split_at(n);
         let (bl, br) = b.split_at(n);
         let (gl, gr) = g.split_at(n);
         let (l, r) = parallel::join(
-            || side(gl, ar, q, dot(ar, bl)),
-            || side(gr, al, q, dot(al, br)),
+            || lhs.evaluate(gl, ar, q, dot(ar, bl)),
+            || rhs.evaluate(gr, al, q, dot(al, br)),
         );
         let (x, inv) = tr.round(&l, &r)?;
         left.extend(l);
         right.extend(r);
         // The final round emits only the folded scalar.
         if n > 1 {
-            g = fold_basis(&g, inv, first, original);
+            g = std::borrow::Cow::Owned(fold_basis(&g, inv, first, original));
             if n == 128 {
                 first = inv;
             }
         }
-        a = (0..n).map(|i| al[i] + ar[i] * x).collect();
-        b = (0..n).map(|i| bl[i] + br[i] * inv).collect();
+        for i in 0..n {
+            a[i] = a[i] + a[i + n] * x;
+            b[i] = b[i] + b[i + n] * inv;
+        }
+        a.truncate(n);
+        b.truncate(n);
     }
     left.extend(right);
     left.extend(a[0].into_bigint().to_bytes_le());
@@ -410,8 +452,14 @@ pub(crate) fn batch_open(root: &[u8], cells: &[Vec<u8>], indices: &[usize]) -> R
     let (mut tr, powers) = batch(root, indices, &y);
     let mut g = vec![Fr::zero(); 256];
     let weights = weights();
-    let mut inv = weights.clone();
-    batch_inversion(&mut inv);
+    static INVERSE: OnceLock<Vec<Fr>> = OnceLock::new();
+    let inv = if let Some(v) = INVERSE.get() {
+        v
+    } else {
+        let mut v = weights.to_vec();
+        batch_inversion(&mut v);
+        INVERSE.get_or_init(|| v)
+    };
     for (&i, &power) in indices.iter().zip(&powers) {
         let mut den: Vec<_> = (0..256).map(|j| index(j) - index(i)).collect();
         batch_inversion(&mut den);

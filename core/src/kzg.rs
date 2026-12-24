@@ -1,7 +1,7 @@
 //! KZG4096 in Go Core's bit-reversed Lagrange order.
 use crate::{require, Result};
 use ark_bls12_381::Fr;
-use ark_ff::{batch_inversion, BigInteger, Field, PrimeField, Zero};
+use ark_ff::{batch_inversion, Field, PrimeField, Zero};
 #[cfg_attr(
     all(feature = "native-kzg", not(target_family = "wasm")),
     path = "kzg/native.rs"
@@ -39,8 +39,15 @@ pub(crate) fn scalar(cell: &[u8]) -> Fr {
         Fr::from_be_bytes_mod_order(&Sha256::digest(cell))
     }
 }
-pub(crate) fn claim(cell: &[u8]) -> Vec<u8> {
-    scalar(cell).into_bigint().to_bytes_be()
+pub(crate) fn claim(value: Fr) -> [u8; 32] {
+    let mut bytes = [0; 32];
+    for (chunk, limb) in bytes
+        .chunks_exact_mut(8)
+        .zip(value.into_bigint().0.into_iter().rev())
+    {
+        chunk.copy_from_slice(&limb.to_be_bytes());
+    }
+    bytes
 }
 
 fn check(bytes: &[u8], digest: &str) -> Result<()> {
@@ -61,10 +68,18 @@ fn bases() -> Result<&'static [G1Affine]> {
         .as_deref()
         .map_err(|e| *e)
 }
-pub(crate) fn commit(cells: &[Vec<u8>]) -> Result<Vec<u8>> {
+pub(crate) fn update(root: &[u8], changes: &[(usize, &[u8], &[u8])]) -> Result<Vec<u8>> {
+    let bases = bases()?;
+    let (points, deltas): (Vec<_>, Vec<_>) = changes
+        .iter()
+        .map(|&(i, old, new)| (bases[i], scalar(new) - scalar(old)))
+        .unzip();
+    backend::update(root, &points, &deltas)
+}
+
+pub(crate) fn commit<'a>(cells: impl Iterator<Item = &'a Vec<u8>> + Clone) -> Result<Vec<u8>> {
     let base = bases()?;
     let (indices, s): (Vec<_>, Vec<_>) = cells
-        .iter()
         .enumerate()
         .filter(|(_, c)| !c.is_empty())
         .map(|(i, c)| (i, scalar(c)))
@@ -80,7 +95,28 @@ pub(crate) fn commit(cells: &[Vec<u8>]) -> Result<Vec<u8>> {
     let b: Vec<_> = indices.into_iter().map(|i| base[i]).collect();
     msm(&b, &s)
 }
-pub(crate) fn open(values: &[Fr], i: usize, _concurrent: usize) -> Result<Vec<u8>> {
+pub(crate) struct Vector {
+    pub(super) values: Vec<Fr>,
+    occupied: Vec<usize>,
+}
+impl Vector {
+    pub(super) fn new(cells: &[Vec<u8>]) -> Self {
+        let mut occupied = Vec::new();
+        let values = cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let value = scalar(c);
+                if !value.is_zero() {
+                    occupied.push(i);
+                }
+                value
+            })
+            .collect();
+        Self { values, occupied }
+    }
+}
+pub(crate) fn open(vector: &Vector, i: usize, _concurrent: usize) -> Result<Vec<u8>> {
     static UNITS: OnceLock<Result<Vec<G1Affine>>> = OnceLock::new();
     let units = UNITS
         .get_or_init(|| {
@@ -93,19 +129,26 @@ pub(crate) fn open(values: &[Fr], i: usize, _concurrent: usize) -> Result<Vec<u8
         .map_err(|e| *e)?;
     let base = bases()?;
     let z = domain();
-    let mut indices: Vec<_> = (0..values.len())
-        .filter(|&j| j != i && !values[j].is_zero())
-        .collect();
+    // Keep the occupied slots in a stable order for all openings of
+    // this vector. Only an absent selector needs an extra diagonal slot.
+    let values = &vector.values;
+    let mut indices = std::borrow::Cow::Borrowed(vector.occupied.as_slice());
+    let at = match indices.binary_search(&i) {
+        Ok(pos) => pos,
+        Err(pos) => {
+            indices.to_mut().insert(pos, i);
+            pos
+        }
+    };
     let mut coeff: Vec<_> = indices.iter().map(|&j| z[j] - z[i]).collect();
+    // arkworks leaves the zero diagonal unchanged.
     batch_inversion(&mut coeff);
     let mut diagonal = Fr::zero();
     for (&j, a) in indices.iter().zip(&mut coeff) {
         *a *= values[j];
         diagonal -= *a * z[j];
     }
-    // The queried term uses the precomputed opening of its unit polynomial.
-    indices.push(i);
-    coeff.push(diagonal / z[i]);
+    coeff[at] = diagonal / z[i];
     #[cfg(all(
         feature = "native-kzg",
         feature = "prover-precompute",
@@ -121,7 +164,7 @@ pub(crate) fn open(values: &[Fr], i: usize, _concurrent: usize) -> Result<Vec<u8
             _concurrent,
         );
     }
-    let mut b: Vec<_> = indices.into_iter().map(|j| base[j]).collect();
+    let mut b: Vec<_> = indices.iter().map(|&j| base[j]).collect();
     b.push(units[i]);
     coeff.push(values[i]);
     msm(&b, &coeff)

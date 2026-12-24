@@ -25,7 +25,7 @@ malt-core = { path = "../malt-core-rust/core" }
 | Commit and open vectors | `Profile::{commit,replace,prepare,prove,verify,batch_prove,batch_verify}` |
 | Build, load and recover one tree | `tree::{State,Lookup,Updater,Nodes,snapshot}`, `encoded::Encoded` |
 | Edit Maps and Lists directly from a Root and a node store | `tree::{apply,append,truncate,set_payload}` |
-| Resolve paths, prove presence, absence and ranges | `query::{Request,prove,prove_many,execute,execute_with_roots,verify,read_metadata,RangeVerifier}` |
+| Resolve paths, prove presence, absence and ranges | `query::{Request,prove,prove_many,verify_many,execute,execute_with_roots,verify,read_metadata,RangeVerifier}` |
 | Transfer and verify evidence | `wire::{encode,decode,verify}`, `hybrid::{Policy,prove,verify}` |
 | Retain branches, export and import candidates | `writer::{Writer,Session,Delta,Candidate,Batch,Receipt}` |
 | Commit objects and collect changes in dependency order | `object::{Graph,GraphDelta}` |
@@ -68,6 +68,11 @@ remain referenced in the base store. Keep that store available alongside
 the output. A List tail deletion or truncation can also read the rightmost
 surviving path. See the [partial storage tests](core/tests/partial.rs).
 Use `Writer::recover` when a complete retained writer is needed.
+For a store that can fetch a complete node by prefix, implement
+`encoded::ArcLookup::get_node_arcs` to return the width and populated
+slots from one snapshot. The default calls `batch_get` for all slots.
+Both paths check the exact node prefix, canonical slot numbers and values.
+Writes produce only the width and nonempty slots.
 
 CIDv1 text defaults to lowercase unpadded Base32. CIDv0 retains its
 `Qm` representation. Input parsing accepts the multibase encodings
@@ -86,10 +91,13 @@ interval, `Request::range` already shares work across the interval.
 ```rust
 let labels = [b"report.txt".as_slice(), b"index.txt".as_slice()];
 let bindings = query::prove_many(writer.root(), &labels, writer.nodes())?;
-for (label, binding) in labels.iter().zip(bindings) {
-    binding.verify(writer.root(), label)?;
-}
+query::verify_many(writer.root(), &labels, &bindings)?;
 ```
+
+Use your independently selected root and labels when verifying remote
+answers. A batch can reuse an already verified opening only for the same
+node, slot, cell and proof bytes. Every binding still undergoes its own
+routing, shape, presence and target checks.
 
 ## Integration
 

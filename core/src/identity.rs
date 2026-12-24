@@ -4,12 +4,18 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
 use sha2::{Digest, Sha256};
 use std::{fmt, str::FromStr};
 
-pub(crate) fn uint(out: &mut Vec<u8>, mut n: u64) {
+fn varint(mut n: u64, buf: &mut [u8; 10]) -> &[u8] {
+    let mut end = 0;
     while n >= 128 {
-        out.push(n as u8 | 128);
+        buf[end] = n as u8 | 128;
         n >>= 7;
+        end += 1;
     }
-    out.push(n as u8);
+    buf[end] = n as u8;
+    &buf[..=end]
+}
+pub(crate) fn uint(out: &mut Vec<u8>, n: u64) {
+    out.extend_from_slice(varint(n, &mut [0; 10]));
 }
 pub(crate) fn read_uint(input: &mut &[u8]) -> Result<u64> {
     let mut value = 0;
@@ -235,17 +241,14 @@ impl Descriptor {
         self.check()?;
         require(!label.is_empty(), "label must be nonempty")?;
         match (self.layout, self.derivation_profile) {
-            (Layout::Map, 2) => {
-                let mut prefix = b"malt:coordinate:sha256:0\0".to_vec();
-                uint(&mut prefix, label.len() as u64);
-                Ok(Coordinate::Key(
-                    Sha256::new()
-                        .chain_update(prefix)
-                        .chain_update(label)
-                        .finalize()
-                        .into(),
-                ))
-            }
+            (Layout::Map, 2) => Ok(Coordinate::Key(
+                Sha256::new()
+                    .chain_update(b"malt:coordinate:sha256:0\0")
+                    .chain_update(varint(label.len() as u64, &mut [0; 10]))
+                    .chain_update(label)
+                    .finalize()
+                    .into(),
+            )),
             (Layout::Map, 1) => Ok(Coordinate::Key(
                 label.try_into().map_err(|_| "expected 32-byte key")?,
             )),

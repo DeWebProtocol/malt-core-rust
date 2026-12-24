@@ -200,3 +200,47 @@ fn batch_bindings_share_only_one_snapshot() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn shared_checks_require_the_same_slot_cell_and_proof() -> Result<()> {
+    for profile in [Profile::Ipa256, Profile::Kzg4096] {
+        let mut s = State::new(Descriptor::list(profile));
+        for i in [0, 1, profile.slots() as u64] {
+            s.insert(i.to_be_bytes(), Cid::raw(&i.to_be_bytes()));
+        }
+        let mut store = Nodes::default();
+        let root = s.build(&mut store)?;
+        let labels = [0u64, 1, 0, 2, u64::MAX].map(u64::to_be_bytes);
+        let bindings = query::prove_many(&root, &labels, &store)?;
+        query::verify_many(&root, &labels, &bindings)?;
+        assert!(query::verify_many(&root, &labels[..4], &bindings).is_err());
+        let mut reordered = bindings.clone();
+        reordered.swap(0, 1);
+        assert!(query::verify_many(&root, &labels, &reordered).is_err());
+        for part in 0..5 {
+            let mut bad = bindings.clone();
+            let path = &mut bad[2].proof.nodes;
+            match part {
+                0 => path[0].metadata_proof[10] ^= 1,
+                1 => path[0].proof[10] ^= 1,
+                2 => path[0].cell[1] ^= 1,
+                3 => path[1].proof[10] ^= 1,
+                _ => bad[2].target = Some(Cid::raw(b"wrong")),
+            }
+            assert!(query::verify_many(&root, &labels, &bad).is_err());
+        }
+        let q = query::Request::range(&root, 0, Some(2));
+        let mut answer = query::execute(&q, &store)?;
+        query::verify(&q, &answer)?;
+        let mut bytes = wire::encode(&q, &answer)?;
+        wire::verify(&q, &bytes[..])?;
+        let second = &mut answer.range.as_mut().unwrap().segments[1].proof.nodes[0];
+        let raw = profile.witness(1, &second.cell, &second.proof)?;
+        let at = bytes.windows(raw.len()).rposition(|w| w == raw).unwrap();
+        bytes[at + 10] ^= 1;
+        assert!(wire::verify(&q, &bytes[..]).is_err());
+        second.proof[10] ^= 1;
+        assert!(query::verify(&q, &answer).is_err());
+    }
+    Ok(())
+}

@@ -259,11 +259,10 @@ impl Writer {
     pub fn export(&self) -> Candidate {
         let mut nodes: Vec<_> = self
             .index
-            .nodes()
+            .vectors()
             .map(|(r, cells)| Vector {
                 reference: r.bytes().expect("validated reference"),
                 cells: cells
-                    .iter()
                     .map(|c| (!c.is_empty()).then(|| Bytes(c.clone())))
                     .collect(),
             })

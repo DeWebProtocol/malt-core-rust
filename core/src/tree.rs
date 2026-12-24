@@ -130,8 +130,17 @@ impl NodeRef {
 }
 pub(crate) fn check_cells(r: &NodeRef, cells: &Cells, budget: &mut usize) -> Result<()> {
     require(cells.len() == r.profile.slots(), "invalid vector width")?;
-    *budget = budget.checked_sub(24 * cells.len()).ok_or("node budget")?;
-    for (slot, c) in cells.iter().enumerate() {
+    check_vector(r, cells.iter(), budget)
+}
+pub(crate) fn check_vector<'a>(
+    r: &NodeRef,
+    cells: impl Iterator<Item = &'a Vec<u8>>,
+    budget: &mut usize,
+) -> Result<()> {
+    *budget = budget
+        .checked_sub(24 * r.profile.slots())
+        .ok_or("node budget")?;
+    for (slot, c) in cells.enumerate() {
         *budget = budget.checked_sub(c.len()).ok_or("node budget")?;
         match c.first() {
             None => (),
@@ -194,14 +203,12 @@ pub(crate) fn slot(key: Coordinate, p: Profile, depth: usize, h: usize) -> Resul
     match key {
         Coordinate::Key(k) => {
             require(depth < 256usize.div_ceil(bits), "Map depth exceeded")?;
-            let mut n = 0;
-            for bit in depth * bits..(depth + 1) * bits {
-                n <<= 1;
-                if bit < 256 {
-                    n |= usize::from((k[bit / 8] >> (7 - bit % 8)) & 1)
-                }
-            }
-            Ok(n)
+            // The supported widths are 8 and 12 bits. A 12-bit digit
+            // starts at bit 0 or 4 of its first byte. Pad the final digit.
+            let start = depth * bits;
+            let byte = start / 8;
+            let word = u16::from_be_bytes([k[byte], k.get(byte + 1).copied().unwrap_or(0)]);
+            Ok((usize::from(word) >> (16 - bits - start % 8)) & (p.slots() - 1))
         }
         Coordinate::Index(i) => {
             require(depth <= h, "List depth exceeded")?;
@@ -228,7 +235,7 @@ impl State {
             target,
         })
     }
-    pub(crate) fn ordered(&self) -> Result<Vec<(Coordinate, &Entry)>> {
+    pub(crate) fn coordinates(&self) -> Result<Vec<(Coordinate, &Entry)>> {
         let d = self.descriptor;
         d.check()?;
         require(
@@ -236,21 +243,33 @@ impl State {
             "Map payload",
         )?;
         require(self.entries.len() <= 1 << 20, "too many entries")?;
-        let mut items = self
-            .entries
+        self.entries
             .iter()
             .map(|e| Ok((d.coordinate(&e.label)?, e)))
-            .collect::<Result<Vec<_>>>()?;
+            .collect()
+    }
+    pub(crate) fn sort_entries(items: &mut [(Coordinate, &Entry)]) -> Result<()> {
         items.sort_unstable_by_key(|x| x.0);
         require(
             items.windows(2).all(|w| w[0].0 != w[1].0),
             "duplicate or colliding coordinate",
         )?;
+        Ok(())
+    }
+    pub(crate) fn ordered(&self) -> Result<Vec<(Coordinate, &Entry)>> {
+        let mut items = self.coordinates()?;
+        Self::sort_entries(&mut items)?;
         Ok(items)
     }
     pub fn build(&self, out: &mut dyn Updater) -> Result<Cid> {
+        self.build_ordered(&self.ordered()?, out)
+    }
+    pub(crate) fn build_ordered(
+        &self,
+        items: &[(Coordinate, &Entry)],
+        out: &mut dyn Updater,
+    ) -> Result<Cid> {
         let d = self.descriptor;
-        let items = self.ordered()?;
         let count = match items.last() {
             Some((Coordinate::Index(i), _)) => i.checked_add(1).ok_or("List overflow")?,
             _ => 0,
@@ -265,7 +284,7 @@ impl State {
             h: height(count, d.vc_profile),
             budget: &AtomicUsize::new(MAX_BYTES),
         };
-        d.root(&builder.build(&items, 0)?)
+        d.root(&builder.build(items, 0)?)
     }
 }
 struct Builder<'a> {
@@ -298,7 +317,10 @@ impl Builder<'_> {
         let mut branches = Vec::new();
         while !items.is_empty() {
             let i = slot(items[0].0, p, depth, self.h)?;
-            let n = items.partition_point(|x| slot(x.0, p, depth, self.h) == Ok(i));
+            let n = 1 + items[1..]
+                .iter()
+                .take_while(|x| slot(x.0, p, depth, self.h) == Ok(i))
+                .count();
             let (group, rest) = items.split_at(n);
             items = rest;
             let terminal = match d.layout {
@@ -442,4 +464,23 @@ impl Snapshot<'_> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn map_digit_matches_bit_order_including_final_padding() -> Result<()> {
+    let k = std::array::from_fn(|i| (i * 73 + 9) as u8);
+    for p in [Profile::Ipa256, Profile::Kzg4096] {
+        let bits = p.bits();
+        for d in 0..256usize.div_ceil(bits) {
+            let mut expected = 0;
+            for j in d * bits..(d + 1) * bits {
+                expected <<= 1;
+                if j < 256 {
+                    expected |= usize::from((k[j / 8] >> (7 - j % 8)) & 1);
+                }
+            }
+            assert_eq!(slot(Coordinate::Key(k), p, d, 0)?, expected);
+        }
+    }
+    Ok(())
 }

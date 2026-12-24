@@ -6,9 +6,40 @@ pub type Cells = Vec<Vec<u8>>;
 impl Profile {
     pub fn commit(self, cells: &[Vec<u8>]) -> Result<Vec<u8>> {
         require(cells.len() <= self.slots(), "too many cells")?;
+        self.commit_iter(cells.iter())
+    }
+    pub(crate) fn commit_iter<'a>(
+        self,
+        cells: impl Iterator<Item = &'a Vec<u8>> + Clone,
+    ) -> Result<Vec<u8>> {
         match self {
             Kzg4096 => kzg::commit(cells),
             Ipa256 => ipa::commit(cells),
+        }
+    }
+    /// Both vectors come from the same validated node. Never accept an
+    /// unchecked caller-supplied base commitment on this path.
+    pub(crate) fn recommit<'a>(
+        self,
+        root: &[u8],
+        previous: impl Iterator<Item = &'a Vec<u8>>,
+        next: impl Iterator<Item = &'a Vec<u8>> + Clone,
+    ) -> Result<Vec<u8>> {
+        let mut changes = Vec::new();
+        for (i, (before, after)) in previous.zip(next.clone()).enumerate() {
+            if before != after {
+                if changes.len() == 8 {
+                    return self.commit_iter(next);
+                }
+                changes.push((i, before.as_slice(), after.as_slice()));
+            }
+        }
+        if changes.is_empty() {
+            return Ok(root.to_vec());
+        }
+        match self {
+            Ipa256 => ipa::update(root, &changes),
+            Kzg4096 => kzg::update(root, &changes),
         }
     }
     pub fn replace(
@@ -22,9 +53,13 @@ impl Profile {
             cells.get(slot).map(Vec::as_slice) == Some(old),
             "unexpected old cell",
         )?;
-        let mut cells = cells.to_vec();
-        cells[slot] = new;
-        self.commit(&cells)
+        require(cells.len() <= self.slots(), "too many cells")?;
+        self.commit_iter(
+            cells
+                .iter()
+                .enumerate()
+                .map(|(i, c)| if i == slot { &new } else { c }),
+        )
     }
     pub fn expand(self, i: usize, cell: &[u8], witness: &[u8]) -> Result<Vec<u8>> {
         require(
@@ -37,26 +72,42 @@ impl Profile {
         }
         proof.extend(witness);
         if self == Kzg4096 {
-            proof.extend(kzg::claim(cell))
+            proof.extend(kzg::claim(kzg::scalar(cell)))
         }
         proof.extend((i as u32).to_be_bytes());
         Ok(proof)
     }
     pub fn witness<'a>(self, i: usize, cell: &[u8], proof: &'a [u8]) -> Result<&'a [u8]> {
+        self.unpack(i, cell, proof).map(|(w, _)| w)
+    }
+    fn unpack<'a>(
+        self,
+        i: usize,
+        cell: &[u8],
+        proof: &'a [u8],
+    ) -> Result<(&'a [u8], ark_bls12_381::Fr)> {
         require(proof.len() == self.proof_size(), "invalid proof size")?;
-        let start = if self == Ipa256 { 4 } else { 0 };
-        let raw = &proof[start..start + self.witness_size()];
-        require(
-            self.expand(i, cell, raw)? == proof,
-            "incorrect claim or index",
-        )?;
-        Ok(raw)
+        require(i < self.slots(), "invalid witness")?;
+        let (body, slot) = proof.split_at(proof.len() - 4);
+        require(slot == (i as u32).to_be_bytes(), "incorrect claim or index")?;
+        match self {
+            Ipa256 => body
+                .strip_prefix(&8u32.to_be_bytes())
+                .map(|w| (w, Default::default()))
+                .ok_or("incorrect claim or index"),
+            Kzg4096 => {
+                let (raw, claim) = body.split_at(self.witness_size());
+                let value = kzg::scalar(cell);
+                require(claim == kzg::claim(value), "incorrect claim or index")?;
+                Ok((raw, value))
+            }
+        }
     }
     pub fn verify(self, root: &[u8], i: usize, cell: &[u8], proof: &[u8]) -> Result<()> {
         require(root.len() == self.width(), "invalid root width")?;
-        let w = self.witness(i, cell, proof)?;
+        let (w, value) = self.unpack(i, cell, proof)?;
         match self {
-            Kzg4096 => kzg::verify(root, i, cell, w),
+            Kzg4096 => kzg::verify(root, i, value, w),
             Ipa256 => ipa::verify(root, i, cell, w),
         }
     }
@@ -148,13 +199,13 @@ impl Profile {
 }
 
 enum Evaluations {
-    Kzg(Vec<ark_bls12_381::Fr>),
+    Kzg(kzg::Vector),
     Ipa(Vec<ark_ed_on_bls12_381_bandersnatch::Fr>),
 }
 impl Evaluations {
     fn new(profile: Profile, cells: &[Vec<u8>]) -> Self {
         match profile {
-            Kzg4096 => Self::Kzg(cells.iter().map(|c| kzg::scalar(c)).collect()),
+            Kzg4096 => Self::Kzg(kzg::Vector::new(cells)),
             Ipa256 => Self::Ipa(ipa::vector(cells)),
         }
     }
@@ -169,7 +220,7 @@ impl Evaluations {
 /// evidence. Verify each result against the caller's root before using it.
 pub struct Prepared {
     root: Vec<u8>,
-    cells: std::sync::Arc<Cells>,
+    pub(crate) cells: std::sync::Arc<Cells>,
     evaluations: Evaluations,
 }
 impl Prepared {
@@ -194,6 +245,7 @@ impl Prepared {
             return Err("expected KZG");
         };
         let mut input: Vec<[u8; 32]> = values
+            .values
             .iter()
             .map(|x| x.into_bigint().to_bytes_be().try_into().unwrap())
             .collect();

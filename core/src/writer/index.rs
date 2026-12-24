@@ -4,9 +4,50 @@ use super::*;
 use crate::commitment::Cells;
 use rpds::{HashTrieMapSync, RedBlackTreeMapSync};
 
+// A retained writer shares unchanged chunks with earlier versions. Flatten
+// only at the public Lookup / copy boundary, never to edit a single slot.
+const BLOCK: usize = 32;
+#[derive(Clone, Debug, PartialEq)]
+struct Blocks(Vec<Arc<Cells>>);
+impl Blocks {
+    fn new(cells: Cells) -> Self {
+        let mut blocks = Vec::with_capacity(cells.len().div_ceil(BLOCK));
+        let mut cells = cells.into_iter();
+        while cells.len() > 0 {
+            let block = &cells.as_slice()[..BLOCK];
+            if block.iter().all(Vec::is_empty) {
+                static EMPTY: OnceLock<Arc<Cells>> = OnceLock::new();
+                blocks.push(
+                    EMPTY
+                        .get_or_init(|| Arc::new(vec![Vec::new(); BLOCK]))
+                        .clone(),
+                );
+                cells.nth(BLOCK - 1);
+            } else {
+                blocks.push(Arc::new(cells.by_ref().take(BLOCK).collect()));
+            }
+        }
+        Self(blocks)
+    }
+    fn iter(&self) -> impl Iterator<Item = &Vec<u8>> + Clone {
+        self.0.iter().flat_map(|chunk| chunk.iter())
+    }
+}
+impl std::ops::Index<usize> for Blocks {
+    type Output = Vec<u8>;
+    fn index(&self, i: usize) -> &Self::Output {
+        &self.0[i / BLOCK][i % BLOCK]
+    }
+}
+impl std::ops::IndexMut<usize> for Blocks {
+    fn index_mut(&mut self, i: usize) -> &mut Self::Output {
+        &mut Arc::make_mut(&mut self.0[i / BLOCK])[i % BLOCK]
+    }
+}
 #[derive(Clone, Debug)]
 struct Stored {
-    cells: Arc<Cells>,
+    parts: Arc<Blocks>,
+    flat: Arc<OnceLock<Arc<Cells>>>,
     occurrences: usize,
     bytes: usize,
     charge: u64,
@@ -23,29 +64,43 @@ pub(super) struct Index {
     bindings: u64,
 }
 
+impl Stored {
+    fn cells(&self) -> &Arc<Cells> {
+        self.flat
+            .get_or_init(|| Arc::new(self.parts.iter().cloned().collect()))
+    }
+}
 impl Lookup for Index {
     fn get_node(&self, key: &NodeRef) -> Result<Arc<Cells>> {
         self.nodes
             .get(key)
-            .map(|n| n.cells.clone())
+            .map(|n| n.cells().clone())
             .ok_or("missing writer node")
     }
 }
 impl Updater for Index {
     fn put_node(&mut self, key: NodeRef, cells: Arc<Cells>) -> Result<()> {
+        require(cells.len() == key.profile.slots(), "invalid vector width")?;
+        self.put_blocks(key, Blocks::new(Arc::unwrap_or_clone(cells)))
+    }
+}
+impl Index {
+    fn put_blocks(&mut self, key: NodeRef, cells: Blocks) -> Result<()> {
         let content = cells.iter().map(Vec::len).sum::<usize>();
-        let bytes = 24 * cells.len() + content;
-        let charge = 256 + 32 * cells.len() as u64 + 2 * (key.profile.width() + content) as u64;
+        let bytes = 24 * key.profile.slots() + content;
+        let charge =
+            256 + 32 * key.profile.slots() as u64 + 2 * (key.profile.width() + content) as u64;
         self.bytes += bytes;
         self.vectors += charge;
         if let Some(node) = self.nodes.get_mut(&key) {
-            require(node.cells == cells, "conflicting materialization")?;
+            require(*node.parts == cells, "conflicting materialization")?;
             node.occurrences += 1;
         } else {
             self.nodes.insert_mut(
                 key,
                 Stored {
-                    cells,
+                    parts: Arc::new(cells),
+                    flat: Arc::default(),
                     occurrences: 1,
                     bytes,
                     charge,
@@ -70,9 +125,12 @@ impl Index {
             vectors: 0,
             bindings: 0,
         };
-        let root = state.build(&mut index)?;
-        for e in state.entries {
-            index.set(index.descriptor.coordinate(&e.label)?, Some(e));
+        let mut items = state.coordinates()?;
+        let keys: Vec<_> = items.iter().map(|(k, _)| *k).collect();
+        State::sort_entries(&mut items)?;
+        let root = state.build_ordered(&items, &mut index)?;
+        for (k, e) in keys.into_iter().zip(state.entries) {
+            index.set(k, Some(e));
         }
         Ok((index, root))
     }
@@ -110,18 +168,24 @@ impl Index {
             _ => 0,
         }
     }
+    pub fn vectors(&self) -> impl Iterator<Item = (&NodeRef, impl Iterator<Item = &Vec<u8>>)> {
+        self.nodes.iter().map(|(r, n)| (r, n.parts.iter()))
+    }
     pub fn nodes(&self) -> impl Iterator<Item = (&NodeRef, &Arc<Cells>)> {
-        self.nodes.iter().map(|(r, n)| (r, &n.cells))
+        self.nodes.iter().map(|(r, n)| (r, n.cells()))
     }
     pub fn node_count(&self) -> usize {
         self.nodes.size()
     }
 
-    fn release(&mut self, r: &NodeRef) -> Result<Arc<Cells>> {
+    fn release(&mut self, r: &NodeRef) -> Result<Cells> {
+        Ok(self.take(r)?.iter().cloned().collect())
+    }
+    fn take(&mut self, r: &NodeRef) -> Result<Arc<Blocks>> {
         let node = self.nodes.get_mut(r).ok_or("missing previous vector")?;
         self.bytes -= node.bytes;
         self.vectors -= node.charge;
-        let cells = node.cells.clone();
+        let cells = node.parts.clone();
         node.occurrences -= 1;
         if node.occurrences == 0 {
             self.nodes.remove_mut(r);
@@ -142,7 +206,7 @@ impl Index {
         // Grow before editing so every old and new position is addressable.
         // Demote the old root to a normal vector by removing metadata.
         if h > before {
-            let mut cells = self.release(&root)?.as_ref().clone();
+            let mut cells = self.release(&root)?;
             cells[0].clear();
             cells.rotate_left(1);
             for level in before..h {
@@ -170,7 +234,7 @@ impl Index {
                 if child.is_empty() {
                     break;
                 }
-                cells = self.release(&root.child(&child)?)?.as_ref().clone();
+                cells = self.release(&root.child(&child)?)?;
                 child = cells[0].clone();
             }
             require(cells.last().unwrap().is_empty(), "List root overflow")?;
@@ -196,9 +260,10 @@ impl Index {
         let d = self.descriptor;
         let p = d.vc_profile;
         let list = d.layout == Layout::List;
-        let mut cells = match old {
-            Some(r) => self.release(&r)?.as_ref().clone(),
-            None => vec![vec![]; p.slots()],
+        let prior = old.as_ref().map(|r| self.take(r)).transpose()?;
+        let mut cells = match &prior {
+            Some(parts) => parts.as_ref().clone(),
+            None => Blocks::new(vec![vec![]; p.slots()]),
         };
         if list && depth == 0 {
             cells[0] = Metadata {
@@ -214,7 +279,10 @@ impl Index {
         };
         while !keys.is_empty() {
             let i = slot(keys[0], p, depth, h)?;
-            let n = keys.partition_point(|&k| slot(k, p, depth, h) == Ok(i));
+            let n = 1 + keys[1..]
+                .iter()
+                .take_while(|&&k| slot(k, p, depth, h) == Ok(i))
+                .count();
             let (group, rest) = keys.split_at(n);
             keys = rest;
             let old = &cells[i];
@@ -257,8 +325,16 @@ impl Index {
                 return Ok(one.clone());
             }
         }
-        check_cells(&r, &cells, budget)?;
-        self.store(&r, cells)
+        check_vector(&r, cells.iter(), budget)?;
+        let commitment = match (old, prior) {
+            (Some(r), Some(before)) => p.recommit(&r.commitment, before.iter(), cells.iter())?,
+            _ => p.commit_iter(cells.iter())?,
+        };
+        let key = NodeRef { commitment, ..r };
+        let mut cell = vec![2];
+        cell.extend_from_slice(&key.commitment);
+        self.put_blocks(key, cells)?;
+        Ok(cell)
     }
     fn store(&mut self, template: &NodeRef, cells: Cells) -> Result<Vec<u8>> {
         let r = NodeRef {

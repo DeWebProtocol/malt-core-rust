@@ -62,3 +62,47 @@ fn encoded_map_update_only_emits_changed_nodes() {
     state.entries[0].target = next;
     assert_eq!(snapshot(&updated, &out, 1).unwrap(), state);
 }
+
+#[test]
+fn sparse_lookup_checks_canonical_slot_keys() -> Result<()> {
+    struct Sparse(ArcSet);
+    impl ArcLookup for Sparse {
+        fn batch_get(&self, _: &str, _: &[String]) -> Result<ArcSet> {
+            panic!("sparse node lookup should avoid key enumeration")
+        }
+        fn get_node_arcs(&self, _: &str, _: &NodeRef) -> Result<ArcSet> {
+            Ok(self.0.clone())
+        }
+    }
+    let mut store = Encoded {
+        scope: "scope".into(),
+        store: Memory::default(),
+    };
+    let mut s = State::new(Descriptor::list(Profile::Kzg4096));
+    s.insert(0u64.to_be_bytes(), Cid::raw(b"value"));
+    let root = s.build(&mut store)?;
+    let (_, node) = root.root()?;
+    assert_eq!(store.store.0.len(), 3);
+    let mut sparse = Encoded {
+        scope: "scope".into(),
+        store: Sparse(store.store.0.clone()),
+    };
+    assert_eq!(sparse.get_node(&node)?, store.get_node(&node)?);
+    let keys = paths(&node)?;
+    let prefix = keys[0].strip_suffix("width").unwrap();
+    for suffix in [
+        "slots/01",
+        "slots/+1",
+        "slots/",
+        "slots/4096",
+        "slots/2/",
+        "other",
+    ] {
+        let mut arcs = store.store.0.clone();
+        let cell = arcs.remove(&keys[2]).unwrap();
+        arcs.insert(format!("{prefix}{suffix}"), cell);
+        sparse.store.0 = arcs;
+        assert!(sparse.get_node(&node).is_err());
+    }
+    Ok(())
+}

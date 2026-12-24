@@ -1,4 +1,4 @@
-use super::{check, domain, require, scalar, verifier_key, Fr, OnceLock, Result};
+use super::{check, domain, require, verifier_key, Fr, OnceLock, Result};
 pub(super) use ark_bls12_381::G1Affine;
 use ark_bls12_381::{Bls12_381, Fq, G1Projective, G2Affine};
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, VariableBaseMSM};
@@ -26,6 +26,14 @@ pub(super) fn msm(b: &[G1Affine], s: &[Fr]) -> Result<Vec<u8>> {
         .map_err(|_| "G1 encoding")?;
     Ok(bytes)
 }
+pub(super) fn update(root: &[u8], b: &[G1Affine], s: &[Fr]) -> Result<Vec<u8>> {
+    let next = decode(root)? + G1Projective::msm(b, s).map_err(|_| "MSM length")?;
+    let mut bytes = Vec::with_capacity(48);
+    next.into_affine()
+        .serialize_compressed(&mut bytes)
+        .map_err(|_| "G1 encoding")?;
+    Ok(bytes)
+}
 fn decode(bytes: &[u8]) -> Result<G1Affine> {
     let p = G1Affine::deserialize_compressed(bytes).map_err(|_| "invalid G1")?;
     let mut raw = Vec::new();
@@ -34,7 +42,7 @@ fn decode(bytes: &[u8]) -> Result<G1Affine> {
     require(raw == bytes, "noncanonical G1")?;
     Ok(p)
 }
-pub(crate) fn verify(root: &[u8], i: usize, cell: &[u8], witness: &[u8]) -> Result<()> {
+pub(crate) fn verify(root: &[u8], i: usize, value: Fr, witness: &[u8]) -> Result<()> {
     static VK: OnceLock<Result<(G2Affine, G2Affine)>> = OnceLock::new();
     let &(g, a) = VK
         .get_or_init(|| {
@@ -45,7 +53,7 @@ pub(crate) fn verify(root: &[u8], i: usize, cell: &[u8], witness: &[u8]) -> Resu
         })
         .as_ref()
         .map_err(|e| *e)?;
-    let u = (decode(root)? - G1Affine::generator() * scalar(cell)).into_affine();
+    let u = (decode(root)? - G1Affine::generator() * value).into_affine();
     let v = (a - g * domain()[i]).into_affine();
     require(
         Bls12_381::multi_pairing([u, decode(witness)?], [-g, v]).is_zero(),

@@ -240,21 +240,27 @@ pub(crate) fn list_context(d: Descriptor, metadata: &[u8]) -> Result<(u64, usize
 
 #[derive(Default)]
 struct Work {
-    nodes: Nodes,
     bytes: usize,
     prepared: HashMap<NodeRef, commitment::Prepared>,
-    proofs: HashMap<(NodeRef, usize), Vec<u8>>,
+    proofs: Option<HashMap<(NodeRef, usize), Vec<u8>>>,
 }
 impl Work {
+    fn shared() -> Self {
+        Self {
+            proofs: Some(HashMap::new()),
+            ..Self::default()
+        }
+    }
     fn load(&mut self, src: &dyn Lookup, r: &NodeRef) -> Result<Arc<commitment::Cells>> {
-        if let Ok(c) = self.nodes.get_node(r) {
-            return Ok(c);
+        if let Some(prepared) = self.prepared.get(r) {
+            return Ok(prepared.cells.clone());
         }
         let cells = src.get_node(r)?;
         let mut left = MAX_BYTES - self.bytes;
         check_cells(r, &cells, &mut left)?;
         self.bytes = MAX_BYTES - left;
-        self.nodes.put_node(r.clone(), cells.clone())?;
+        self.prepared
+            .insert(r.clone(), r.profile.prepare(&r.commitment, cells.clone())?);
         Ok(cells)
     }
     fn prove(&mut self, root: &Cid, label: &[u8], src: &dyn Lookup) -> Result<Binding> {
@@ -272,10 +278,6 @@ impl Work {
         let target = loop {
             let depth = proof.nodes.len();
             let cells = self.load(src, &r)?;
-            if !self.prepared.contains_key(&r) {
-                self.prepared
-                    .insert(r.clone(), p.prepare(&r.commitment, cells.clone())?);
-            }
             let mut o = Opening::default();
             if depth == 0 && d.layout == Layout::List {
                 o.metadata = cells[0].clone();
@@ -297,30 +299,37 @@ impl Work {
             }
             break terminal(d, label, key, depth, h, count, c)?;
         };
-        // A List root can need both metadata and a data opening. Once
-        // metadata is cached, the remaining opening gets the full pool.
-        let paired = d.layout == Layout::List
-            && jobs.len() >= 2
-            && jobs[..2]
-                .iter()
-                .all(|(key, _, _)| !self.proofs.contains_key(key));
-        let openings = parallel::map(jobs.len(), |j| {
-            let key = &jobs[j].0;
-            match self.proofs.get(key) {
-                Some(v) => Ok(v.clone()),
-                None => self.prepared[&key.0]
-                    .open_concurrent(key.1, if paired && j < 2 { 2 } else { 1 }),
-            }
-        });
-        for ((key, depth, metadata), opening) in jobs.into_iter().zip(openings) {
-            let bytes = opening?;
-            self.proofs.entry(key).or_insert_with(|| bytes.clone());
+        // Resolve cache hits before scheduling work. For a shared path
+        // this often leaves only a single new leaf to open.
+        let mut assign = |depth: usize, meta: bool, bytes: Vec<u8>| {
             let node = &mut proof.nodes[depth];
-            if metadata {
+            if meta {
                 node.metadata_proof = bytes;
             } else {
                 node.proof = bytes;
             }
+        };
+        if let Some(cache) = &self.proofs {
+            jobs.retain(|(key, depth, meta)| {
+                if let Some(hit) = cache.get(key) {
+                    assign(*depth, *meta, hit.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let paired = jobs.len() >= 2 && jobs[0].2 && jobs[1].1 == 0;
+        let openings = parallel::map(jobs.len(), |j| {
+            let key = &jobs[j].0;
+            self.prepared[&key.0].open_concurrent(key.1, if paired && j < 2 { 2 } else { 1 })
+        });
+        for ((key, depth, metadata), opening) in jobs.into_iter().zip(openings) {
+            let bytes = opening?;
+            if let Some(cache) = &mut self.proofs {
+                cache.insert(key, bytes.clone());
+            }
+            assign(depth, metadata, bytes);
         }
         Ok(Binding {
             present: target.is_some(),
@@ -348,7 +357,7 @@ pub fn prove_many(
         !labels.is_empty() && labels.len() <= MAX_RANGE as usize,
         "invalid binding count",
     )?;
-    let mut work = Work::default();
+    let mut work = Work::shared();
     let mut budget = Budget::default();
     labels
         .iter()
@@ -358,6 +367,53 @@ pub fn prove_many(
             Ok(binding)
         })
         .collect()
+}
+
+/// Verify the ordered output of prove_many. Every label is routed and
+/// checked independently, even when the authenticated path is shared.
+pub fn verify_many(root: &Cid, labels: &[impl AsRef<[u8]>], bindings: &[Binding]) -> Result<()> {
+    require(
+        !labels.is_empty() && labels.len() == bindings.len() && labels.len() <= MAX_RANGE as usize,
+        "invalid binding count",
+    )?;
+    let verified = Verified::default();
+    let mut budget = Budget::default();
+    for (label, b) in labels.iter().zip(bindings) {
+        budget.charge(b)?;
+        b.check_cached(root, label.as_ref(), None, true, Some(&verified))?;
+    }
+    Ok(())
+}
+
+// Keep only exact, successfully verified openings, local to one batch.
+// Limit both count and cell size so streaming verification stays bounded.
+type Evidence = HashMap<(NodeRef, usize), (Vec<u8>, Vec<u8>)>;
+#[derive(Default)]
+pub(crate) struct Verified(std::sync::Mutex<Evidence>);
+impl Verified {
+    fn verify(&self, node: &NodeRef, i: usize, cell: &[u8], proof: &[u8]) -> Result<()> {
+        if cell.len() > 1024 {
+            return node.profile.verify(&node.commitment, i, cell, proof);
+        }
+        let key = (node.clone(), i);
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|(c, p)| c == cell && p == proof)
+        {
+            return Ok(());
+        }
+        // Do not hold a lock while running the parallel backend.
+        node.profile.verify(&node.commitment, i, cell, proof)?;
+        let mut cache = self.0.lock().unwrap();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, (cell.to_vec(), proof.to_vec()));
+        Ok(())
+    }
 }
 
 impl Binding {
@@ -370,6 +426,16 @@ impl Binding {
         label: &[u8],
         shared: Option<&Opening>,
         authenticate: bool,
+    ) -> Result<()> {
+        self.check_cached(root, label, shared, authenticate, None)
+    }
+    pub(crate) fn check_cached(
+        &self,
+        root: &Cid,
+        label: &[u8],
+        shared: Option<&Opening>,
+        authenticate: bool,
+        verified: Option<&Verified>,
     ) -> Result<()> {
         let (d, mut r) = root.checked()?;
         let key = d.coordinate(label)?;
@@ -391,7 +457,7 @@ impl Binding {
                     s.metadata == o.metadata && s.metadata_proof == o.metadata_proof
                 });
                 if authenticate && !same {
-                    checks.push((r.commitment.clone(), 0, &o.metadata, &o.metadata_proof));
+                    checks.push((r.clone(), 0, &o.metadata, &o.metadata_proof));
                 }
                 if matches!(key,Coordinate::Index(i) if i>=count) {
                     require(
@@ -408,7 +474,7 @@ impl Binding {
             }
             let i = slot(key, p, depth, h)?;
             if authenticate {
-                checks.push((r.commitment.clone(), i, &o.cell, &o.proof));
+                checks.push((r.clone(), i, &o.cell, &o.proof));
             }
             if last {
                 require(
@@ -423,7 +489,10 @@ impl Binding {
         // collected opening, including the List length.
         parallel::check(checks.len(), |j| {
             let (root, i, cell, proof) = &checks[j];
-            p.verify(root, *i, cell, proof)
+            match verified {
+                Some(cache) => cache.verify(root, *i, cell, proof),
+                None => p.verify(&root.commitment, *i, cell, proof),
+            }
         })
     }
     pub fn metadata(&self) -> Result<Metadata> {
@@ -467,7 +536,7 @@ pub fn execute_with_roots<'a>(
             "range requires List",
         )?;
         let src = lookup(&current)?;
-        let mut work = Work::default();
+        let mut work = Work::shared();
         let b = work.prove(&current, &u64::MAX.to_be_bytes(), src)?;
         budget.charge(&b)?;
         let meta = b.metadata()?;
@@ -537,9 +606,16 @@ pub(crate) fn check(q: &Request, r: &Response, auth: bool) -> Result<()> {
                 bounds.clone().count() == range.segments.len(),
                 "wrong segment count",
             )?;
+            let verified = Verified::default();
             for (i, item) in bounds.zip(&range.segments) {
                 budget.charge(item)?;
-                item.check(&current, &i.to_be_bytes(), Some(&b.proof.nodes[0]), auth)?
+                item.check_cached(
+                    &current,
+                    &i.to_be_bytes(),
+                    Some(&b.proof.nodes[0]),
+                    auth,
+                    Some(&verified),
+                )?
             }
             Ok(())
         }
@@ -562,6 +638,7 @@ pub struct RangeVerifier<'a> {
     root: &'a Cid,
     meta: Metadata,
     shared: &'a Opening,
+    verified: Verified,
 }
 impl<'a> RangeVerifier<'a> {
     pub fn new(root: &'a Cid, evidence: &'a Binding) -> Result<Self> {
@@ -571,6 +648,7 @@ impl<'a> RangeVerifier<'a> {
             root,
             meta: evidence.metadata()?,
             shared: &evidence.proof.nodes[0],
+            verified: Verified::default(),
         })
     }
     pub fn metadata(&self) -> &Metadata {
@@ -578,6 +656,12 @@ impl<'a> RangeVerifier<'a> {
     }
     pub fn segment(&self, i: u64, b: &Binding) -> Result<()> {
         require(i < self.meta.count, "index outside authenticated extent")?;
-        b.check(self.root, &i.to_be_bytes(), Some(self.shared), true)
+        b.check_cached(
+            self.root,
+            &i.to_be_bytes(),
+            Some(self.shared),
+            true,
+            Some(&self.verified),
+        )
     }
 }

@@ -93,6 +93,7 @@ pub(crate) struct Reader<R> {
     src: R,
     left: usize,
     pub(crate) budget: Budget,
+    verified: Verified,
 }
 impl<R: Read> Reader<R> {
     pub(crate) fn new(src: R) -> Self {
@@ -100,6 +101,7 @@ impl<R: Read> Reader<R> {
             src,
             left: MAX_BYTES,
             budget: Budget::default(),
+            verified: Verified::default(),
         }
     }
     pub(crate) fn finish(mut self) -> Result<()> {
@@ -241,7 +243,7 @@ impl<R: Read> Reader<R> {
                 nodes,
             },
         };
-        b.check(root, label, shared, verify)?;
+        b.check_cached(root, label, shared, verify, shared.map(|_| &self.verified))?;
         Ok(b)
     }
     pub(crate) fn path(&mut self, q: &Request, auth: bool) -> Result<(Response, Answer)> {
