@@ -257,19 +257,6 @@ impl Work {
         self.nodes.put_node(r.clone(), cells.clone())?;
         Ok(cells)
     }
-    fn open(&mut self, r: &NodeRef, cells: &Arc<commitment::Cells>, i: usize) -> Result<Vec<u8>> {
-        let key = (r.clone(), i);
-        if let Some(v) = self.proofs.get(&key) {
-            return Ok(v.clone());
-        }
-        if !self.prepared.contains_key(r) {
-            self.prepared
-                .insert(r.clone(), r.profile.prepare(&r.commitment, cells.clone())?);
-        }
-        let proof = self.prepared[r].open(i)?;
-        self.proofs.insert(key, proof.clone());
-        Ok(proof)
-    }
     fn prove(&mut self, root: &Cid, label: &[u8], src: &dyn Lookup) -> Result<Binding> {
         let (d, mut r) = root.checked()?;
         let key = d.coordinate(label)?;
@@ -279,14 +266,21 @@ impl Work {
             nodes: vec![],
         };
         let (mut count, mut h) = (0, 0);
+        // Lookups stay on the caller thread. Only immutable prepared vectors
+        // are shared across independent openings along this path.
+        let mut jobs = Vec::new();
         let target = loop {
             let depth = proof.nodes.len();
             let cells = self.load(src, &r)?;
+            if !self.prepared.contains_key(&r) {
+                self.prepared
+                    .insert(r.clone(), p.prepare(&r.commitment, cells.clone())?);
+            }
             let mut o = Opening::default();
             if depth == 0 && d.layout == Layout::List {
                 o.metadata = cells[0].clone();
                 (count, h) = list_context(d, &o.metadata)?;
-                o.metadata_proof = self.open(&r, &cells, 0)?;
+                jobs.push(((r.clone(), 0), depth, true));
                 if matches!(key,Coordinate::Index(i) if i>=count) {
                     proof.nodes.push(o);
                     break None;
@@ -295,7 +289,7 @@ impl Work {
             let i = slot(key, p, depth, h)?;
             let c = &cells[i];
             o.cell = c.clone();
-            o.proof = self.open(&r, &cells, i)?;
+            jobs.push(((r.clone(), i), depth, false));
             proof.nodes.push(o);
             if c.first() == Some(&2) {
                 r = r.child(c)?;
@@ -303,6 +297,23 @@ impl Work {
             }
             break terminal(d, label, key, depth, h, count, c)?;
         };
+        let openings = parallel::map(jobs.len(), |j| {
+            let key = &jobs[j].0;
+            match self.proofs.get(key) {
+                Some(v) => Ok(v.clone()),
+                None => self.prepared[&key.0].open(key.1),
+            }
+        });
+        for ((key, depth, metadata), opening) in jobs.into_iter().zip(openings) {
+            let bytes = opening?;
+            self.proofs.entry(key).or_insert_with(|| bytes.clone());
+            let node = &mut proof.nodes[depth];
+            if metadata {
+                node.metadata_proof = bytes;
+            } else {
+                node.proof = bytes;
+            }
+        }
         Ok(Binding {
             present: target.is_some(),
             target,
@@ -337,6 +348,7 @@ impl Binding {
             "invalid binding shape",
         )?;
         let (count, h) = list_context(d, &nodes[0].metadata)?;
+        let mut checks = Vec::new();
         for (depth, o) in nodes.iter().enumerate() {
             let last = depth + 1 == nodes.len();
             if d.layout == Layout::List && depth == 0 {
@@ -344,13 +356,14 @@ impl Binding {
                     s.metadata == o.metadata && s.metadata_proof == o.metadata_proof
                 });
                 if authenticate && !same {
-                    p.verify(&r.commitment, 0, &o.metadata, &o.metadata_proof)?
+                    checks.push((r.commitment.clone(), 0, &o.metadata, &o.metadata_proof));
                 }
                 if matches!(key,Coordinate::Index(i) if i>=count) {
-                    return require(
+                    require(
                         last && !self.present && o.cell.is_empty() && o.proof.is_empty(),
                         "invalid bounds proof",
-                    );
+                    )?;
+                    break;
                 }
             } else {
                 require(
@@ -360,17 +373,23 @@ impl Binding {
             }
             let i = slot(key, p, depth, h)?;
             if authenticate {
-                p.verify(&r.commitment, i, &o.cell, &o.proof)?
+                checks.push((r.commitment.clone(), i, &o.cell, &o.proof));
             }
             if last {
-                return require(
+                require(
                     terminal(d, label, key, depth, h, count, &o.cell)? == self.target,
                     "incorrect binding target",
-                );
+                )?;
+                break;
             }
             r = r.child(&o.cell)?;
         }
-        Err("unterminated proof")
+        // Both terminal and out-of-bounds paths must authenticate every
+        // collected opening, including the List length.
+        parallel::check(checks.len(), |j| {
+            let (root, i, cell, proof) = &checks[j];
+            p.verify(root, *i, cell, proof)
+        })
     }
     pub fn metadata(&self) -> Result<Metadata> {
         Metadata::parse(&self.proof.nodes.first().ok_or("missing metadata")?.metadata)

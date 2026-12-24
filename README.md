@@ -82,6 +82,19 @@ session. The [optional CUDA crate](accelerators/cuda/README.md) requires
 separate hardware qualification. Enable `ipa-precompute` on `malt-core`
 or `malt-host` to try lazy fixed-base tables for sparse IPA commitments.
 
+### CPU settings
+
+Native builds use Rayon for independent subtrees, path openings and IPA
+operations. Set `RAYON_NUM_THREADS` before the first call to limit the
+global worker pool. Rust callers can also use `rayon::ThreadPool::install`.
+Storage callbacks run on the calling thread in traversal order. WebAssembly
+uses the single-threaded implementation.
+
+The default `native-kzg` feature uses BLST on native targets. Use
+`default-features = false` on the `malt-core` dependency for the arkworks
+KZG implementation used on WebAssembly. Both paths use the same parameters
+and proof encoding. See [migration notes](docs/migration.md) for details.
+
 ## Checks
 
 Use Rust 1.92.0, Git, a native C toolchain and Node.js 24. The initial fetch
@@ -94,6 +107,7 @@ export CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4 RUST_TEST_THREADS=4
 cargo fmt -p malt-core -p malt-host -p malt-cuda --check
 cargo clippy --locked -p malt-core -p malt-host -p malt-cuda --all-targets --all-features -- -D warnings
 cargo test --locked --release
+cargo test --locked --release -p malt-core --no-default-features --test conformance --test parallel
 cargo build --locked --release --target wasm32-unknown-unknown -p malt-core --example conformance
 node --test tests/core-wasm.mjs
 bindings/tests/run.sh

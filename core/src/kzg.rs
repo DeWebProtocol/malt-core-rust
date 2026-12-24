@@ -1,9 +1,18 @@
 //! KZG4096 in Go Core's bit-reversed Lagrange order.
 use crate::{require, Result};
-use ark_bls12_381::{Bls12_381, Fq, Fr, G1Affine, G1Projective, G2Affine};
-use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, VariableBaseMSM};
+use ark_bls12_381::Fr;
 use ark_ff::{batch_inversion, BigInteger, Field, PrimeField, Zero};
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+#[cfg_attr(
+    all(feature = "native-kzg", not(target_family = "wasm")),
+    path = "kzg/native.rs"
+)]
+#[cfg_attr(
+    not(all(feature = "native-kzg", not(target_family = "wasm"))),
+    path = "kzg/portable.rs"
+)]
+mod backend;
+pub(crate) use backend::verify;
+use backend::{msm, points, G1Affine};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
@@ -40,19 +49,6 @@ fn check(bytes: &[u8], digest: &str) -> Result<()> {
         "incorrect KZG setup digest",
     )
 }
-fn points(bytes: &[u8], digest: &str) -> Result<Vec<G1Affine>> {
-    check(bytes, digest)?;
-    // The pinned assets are validated uncompressed big-endian coordinates.
-    Ok(bytes
-        .chunks_exact(96)
-        .map(|p| {
-            G1Affine::new_unchecked(
-                Fq::from_be_bytes_mod_order(&p[..48]),
-                Fq::from_be_bytes_mod_order(&p[48..]),
-            )
-        })
-        .collect())
-}
 fn bases() -> Result<&'static [G1Affine]> {
     static BASES: OnceLock<Result<Vec<G1Affine>>> = OnceLock::new();
     BASES
@@ -64,15 +60,6 @@ fn bases() -> Result<&'static [G1Affine]> {
         })
         .as_deref()
         .map_err(|e| *e)
-}
-fn msm(b: &[G1Affine], s: &[Fr]) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    G1Projective::msm(b, s)
-        .map_err(|_| "MSM length")?
-        .into_affine()
-        .serialize_compressed(&mut bytes)
-        .map_err(|_| "G1 encoding")?;
-    Ok(bytes)
 }
 pub(crate) fn commit(cells: &[Vec<u8>]) -> Result<Vec<u8>> {
     let base = bases()?;
@@ -114,37 +101,14 @@ pub(crate) fn open(values: &[Fr], i: usize) -> Result<Vec<u8>> {
     coeff.extend([diagonal / z[i], values[i]]);
     msm(&b, &coeff)
 }
-fn decode(bytes: &[u8]) -> Result<G1Affine> {
-    let p = G1Affine::deserialize_compressed(bytes).map_err(|_| "invalid G1")?;
-    let mut raw = Vec::new();
-    p.serialize_compressed(&mut raw)
-        .map_err(|_| "G1 encoding")?;
-    require(raw == bytes, "noncanonical G1")?;
-    Ok(p)
+fn verifier_key() -> Result<&'static [u8]> {
+    let data = include_bytes!("../../tests/setup/trusted_setup_verifier.bin");
+    check(
+        data,
+        "cb309e7babbbfc398ba780e993f9cdce0a3580ec14b76ce155876a3e249e5c66",
+    )?;
+    Ok(data)
 }
-pub(crate) fn verify(root: &[u8], i: usize, cell: &[u8], witness: &[u8]) -> Result<()> {
-    static VK: OnceLock<Result<(G2Affine, G2Affine)>> = OnceLock::new();
-    let &(g, a) = VK
-        .get_or_init(|| {
-            let data = include_bytes!("../../tests/setup/trusted_setup_verifier.bin");
-            check(
-                data,
-                "cb309e7babbbfc398ba780e993f9cdce0a3580ec14b76ce155876a3e249e5c66",
-            )?;
-            let point =
-                |b: &[u8]| G2Affine::deserialize_compressed(b).map_err(|_| "invalid verifier key");
-            Ok((point(&data[..96])?, point(&data[96..])?))
-        })
-        .as_ref()
-        .map_err(|e| *e)?;
-    let u = (decode(root)? - G1Affine::generator() * scalar(cell)).into_affine();
-    let v = (a - g * domain()[i]).into_affine();
-    require(
-        Bls12_381::multi_pairing([u, decode(witness)?], [-g, v]).is_zero(),
-        "invalid KZG opening",
-    )
-}
-
 pub(crate) fn parameters() -> Result<&'static [u8]> {
     bases()?;
     Ok(include_bytes!("../parameters/trusted_setup_writer.bin"))

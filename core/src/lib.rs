@@ -21,6 +21,7 @@ mod ipa;
 pub mod json;
 mod kzg;
 pub mod object;
+mod parallel;
 pub mod query;
 pub mod tree;
 pub mod wire;

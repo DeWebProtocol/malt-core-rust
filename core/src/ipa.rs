@@ -1,5 +1,5 @@
 //! IPA256 compatible with the Go Core fork of go-ipa (see LICENSE-goipa).
-use crate::{require, Profile, Result};
+use crate::{parallel, require, Profile, Result};
 use ark_ec::{twisted_edwards::TECurveConfig, CurveGroup, VariableBaseMSM};
 use ark_ed_on_bls12_381_bandersnatch::{
     EdwardsAffine as Point, EdwardsConfig as Config, EdwardsProjective as Group, Fq, Fr,
@@ -92,7 +92,13 @@ pub(crate) fn commit(cells: &[Vec<u8>]) -> Result<Vec<u8>> {
             [const { OnceLock::new() }; 256];
         let mut sum = Group::zero();
         for (i, c) in cells.iter().enumerate().filter(|(_, c)| !c.is_empty()) {
-            let table = TABLES[i].get_or_init(|| BatchMulPreprocessing::new(bases[i].into(), 1));
+            // Never wait on a OnceLock while its initializer schedules Rayon work.
+            let table = if let Some(table) = TABLES[i].get() {
+                table
+            } else {
+                let table = BatchMulPreprocessing::new(bases[i].into(), 1);
+                TABLES[i].get_or_init(|| table)
+            };
             sum += table.batch_mul(&[scalar(c)])[0];
         }
         return Ok(encode(sum.into_affine()));
@@ -177,12 +183,14 @@ fn prove_ipa(mut tr: Transcript, c: Point, t: Fr, mut a: Vec<Fr>) -> Result<Vec<
         let (al, ar) = a.split_at(n);
         let (bl, br) = b.split_at(n);
         let (gl, gr) = g.split_at(n);
-        let l = encode((msm(gl, ar) + q * dot(ar, bl)).into_affine());
-        let r = encode((msm(gr, al) + q * dot(al, br)).into_affine());
+        let (l, r) = parallel::join(
+            || encode((msm(gl, ar) + q * dot(ar, bl)).into_affine()),
+            || encode((msm(gr, al) + q * dot(al, br)).into_affine()),
+        );
         let (x, inv) = tr.round(&l, &r)?;
         left.extend(l);
         right.extend(r);
-        let folded: Vec<_> = (0..n).map(|i| gl[i] + gr[i] * inv).collect();
+        let folded = parallel::map(n, |i| gl[i] + gr[i] * inv);
         g = Group::normalize_batch(&folded);
         a = (0..n).map(|i| al[i] + ar[i] * x).collect();
         b = (0..n).map(|i| bl[i] + br[i] * inv).collect();
@@ -199,16 +207,29 @@ fn check_ipa(mut tr: Transcript, c: Point, t: Fr, y: Fr, w: &[u8]) -> Result<()>
         "noncanonical IPA scalar",
     )?;
     let q = tr.start(c, t, y);
-    let mut expected = c + q * y;
+    let mut rounds = Vec::with_capacity(8);
     let mut fold = vec![Fr::ONE];
     for i in 0..8 {
         let l = &w[i * 32..i * 32 + 32];
         let r = &w[256 + i * 32..288 + i * 32];
         let (x, inv) = tr.round(l, r)?;
-        expected += decode(l)? * x + decode(r)? * inv;
+        rounds.push((l, r, x, inv));
         fold = fold.into_iter().flat_map(|s| [s, s * inv]).collect();
     }
-    let got = msm(bases()?, &fold) * a + q * (a * dot(&fold, &coefficients(t)));
+    let bases = bases()?;
+    let (got, terms) = parallel::join(
+        || msm(bases, &fold) * a + q * (a * dot(&fold, &coefficients(t))),
+        || {
+            parallel::map(rounds.len(), |i| -> Result<Group> {
+                let (l, r, x, inv) = rounds[i];
+                Ok(decode(l)? * x + decode(r)? * inv)
+            })
+        },
+    );
+    let mut expected = c + q * y;
+    for term in terms {
+        expected += term?;
+    }
     require(
         encode(got.into_affine()) == encode(expected.into_affine()),
         "invalid IPA proof",

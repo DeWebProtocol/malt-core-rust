@@ -235,16 +235,17 @@ impl<'a> Edit<'a> {
             [(_, e)] => Ok(leaf(Layout::Map, &e.label, &e.target)),
             _ => {
                 let entries: Vec<_> = live.iter().map(|(k, e)| (*k, e)).collect();
+                let budget = AtomicUsize::new(self.writes);
                 let mut builder = Builder {
                     d,
                     out: &mut self.pending,
                     meta: Metadata::default(),
                     h: 0,
-                    budget: self.writes,
+                    budget: &budget,
                 };
                 let mut cell = vec![2];
                 cell.extend(builder.build(&entries, depth + 1)?);
-                self.writes = builder.budget;
+                self.writes = budget.into_inner();
                 Ok(cell)
             }
         }

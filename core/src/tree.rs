@@ -5,7 +5,13 @@ use crate::{
     *,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 mod edit;
 pub use edit::{append, apply, set_payload, truncate};
@@ -257,7 +263,7 @@ impl State {
                 payload_cid: self.payload_cid.clone(),
             },
             h: height(count, d.vc_profile),
-            budget: MAX_BYTES,
+            budget: &AtomicUsize::new(MAX_BYTES),
         };
         d.root(&builder.build(&items, 0)?)
     }
@@ -267,8 +273,19 @@ struct Builder<'a> {
     out: &'a mut dyn Updater,
     meta: Metadata,
     h: usize,
-    budget: usize,
+    budget: &'a AtomicUsize,
 }
+
+// Preserve every logical write, including repeated identical List pages.
+#[derive(Default)]
+struct Staged(Vec<(NodeRef, Arc<Cells>)>);
+impl Updater for Staged {
+    fn put_node(&mut self, key: NodeRef, cells: Arc<Cells>) -> Result<()> {
+        self.0.push((key, cells));
+        Ok(())
+    }
+}
+
 impl Builder<'_> {
     fn build(&mut self, mut items: &[(Coordinate, &Entry)], depth: usize) -> Result<Vec<u8>> {
         let d = self.d;
@@ -277,6 +294,8 @@ impl Builder<'_> {
         if depth == 0 && d.layout == Layout::List {
             cells[0] = self.meta.cell()
         }
+        let split = depth == 0 && parallel::enabled();
+        let mut branches = Vec::new();
         while !items.is_empty() {
             let i = slot(items[0].0, p, depth, self.h)?;
             let n = items.partition_point(|x| slot(x.0, p, depth, self.h) == Ok(i));
@@ -286,21 +305,56 @@ impl Builder<'_> {
                 Layout::Map => n == 1,
                 Layout::List => depth == self.h,
             };
-            cells[i] = if terminal {
+            if terminal {
                 let e = group[0].1;
-                leaf(d.layout, &e.label, &e.target)
+                cells[i] = leaf(d.layout, &e.label, &e.target);
+            } else if split {
+                branches.push((i, group));
             } else {
-                let mut c = vec![2];
-                c.extend(self.build(group, depth + 1)?);
-                c
-            };
+                cells[i].push(2);
+                cells[i].extend(self.build(group, depth + 1)?);
+            }
+        }
+        // Limit temporary storage and keep the caller's Updater on this
+        // thread. Replay depth-first in slot order regardless of scheduling.
+        for chunk in branches.chunks(32) {
+            let h = self.h;
+            let budget = self.budget;
+            let results = parallel::map(chunk.len(), |j| -> Result<_> {
+                let (i, group) = chunk[j];
+                let mut staged = Staged::default();
+                let mut child = Builder {
+                    d,
+                    out: &mut staged,
+                    meta: Metadata::default(),
+                    h,
+                    budget,
+                };
+                let commitment = child.build(group, depth + 1)?;
+                Ok((i, commitment, staged))
+            });
+            for result in results {
+                let (i, commitment, staged) = result?;
+                for (key, node) in staged.0 {
+                    self.out.put_node(key, node)?;
+                }
+                cells[i].push(2);
+                cells[i].extend(commitment);
+            }
         }
         let mut r = NodeRef {
             layout: d.layout,
             profile: p,
             commitment: vec![],
         };
-        check_cells(&r, &cells, &mut self.budget)?;
+        // A single logical byte limit covers all outstanding subtrees.
+        let mut left = MAX_BYTES;
+        check_cells(&r, &cells, &mut left)?;
+        self.budget
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+                b.checked_sub(MAX_BYTES - left)
+            })
+            .map_err(|_| "node budget")?;
         r.commitment = p.commit(&cells)?;
         let commitment = r.commitment.clone();
         self.out.put_node(r, Arc::new(cells))?;

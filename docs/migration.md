@@ -33,6 +33,25 @@ cmp conformance/authentication-v1.json ../malt-core-rust/tests/vectors/authentic
 diff -r protocol/schemas ../malt-core-rust/core/schemas
 ```
 
+## Native CPU execution
+
+The native KZG backend uses the pinned rust-kzg BLST types for setup points,
+group operations and pairings. It checks the subgroup and compressed encoding
+of each untrusted G1 point. BLST receives little-endian scalars for its
+multi-scalar multiplication. The SDK enables BLST's `no-threads` feature
+so Rayon owns the CPU budget. Cargo feature unification can also disable
+BLST's internal pool for other users of that version in the same build.
+Disable `native-kzg` with `--no-default-features -p malt-core` to run the
+arkworks KZG backend on a native target. Native IPA still uses Rayon.
+
+Full builds split work at the root and stage up to 32 child branches at
+a time. All branches share the original logical byte budget. The caller
+receives writes in depth-first slot order, including repeated pages.
+Proof generation reads the requested path on the caller thread before
+opening its vectors. Verification checks the route and then authenticates
+the requested openings, including List bounds. Parallel scheduling leaves
+the IPA transcript and the serialized opening order unchanged.
+
 ## Consumer boundaries
 
 * The [native and WebAssembly host](../bindings/README.md) has one byte

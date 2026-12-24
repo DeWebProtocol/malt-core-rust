@@ -5,6 +5,8 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
+default = ["native-kzg"]
+native-kzg = ["dep:blst", "dep:kzg", "dep:rust-kzg-blst"]
 ipa-precompute = []
 
 [dependencies]
@@ -25,3 +27,10 @@ rpds = "=1.2.0"
 [[example]]
 name = "conformance"
 crate-type = ["cdylib"]
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+ark-ec = { workspace = true, features = ["parallel"] }
+rayon = "1.12"
+kzg = { workspace = true, optional = true }
+rust-kzg-blst = { workspace = true, optional = true }
+blst = { version = "=0.3.16", features = ["no-threads"], optional = true }
