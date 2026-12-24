@@ -35,7 +35,13 @@ The caller chooses a trusted Root and exact query independently. Treat
 materialized vectors, prepared openings and decoded results as untrusted.
 Call `query::verify` or `wire::verify` before using an answer. A verified
 absence can stop an explicit path early. A missing physical node is an error.
-Use `Candidate::encode` to enforce both decoded and wire size limits.
+Use `Writer::encode` to serialize directly from a retained writer, or
+`Candidate::encode` for an existing candidate. Both honor the wire size
+limit. The host emits one node at a time into the result buffer.
+For native streaming, pass a buffered sink to `Writer::write_candidate`.
+The caller controls the sink's byte limit and handles partial writes on error.
+Sessions default to caller-managed retention. Release unused handles
+promptly, or use `Session::new` to set application-specific quotas.
 `Receipt::validate` binds the acknowledgement to the structural batch digest.
 Call `Batch::validate` separately to check every materialization. Authorization, durable
 transactions, publication and acceptance of a new Root stay with the host.

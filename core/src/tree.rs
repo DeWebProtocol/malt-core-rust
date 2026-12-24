@@ -5,13 +5,7 @@ use crate::{
     *,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-};
+use std::{collections::HashMap, sync::Arc};
 
 mod edit;
 pub use edit::{append, apply, set_payload, truncate};
@@ -121,27 +115,22 @@ impl NodeRef {
         })
     }
     pub fn validate(&self, cells: &Cells) -> Result<()> {
-        check_cells(self, cells, &mut MAX_BYTES.clone())?;
+        check_cells(self, cells)?;
         require(
             self.profile.commit(cells)? == self.commitment,
             "incorrect vector commitment",
         )
     }
 }
-pub(crate) fn check_cells(r: &NodeRef, cells: &Cells, budget: &mut usize) -> Result<()> {
+pub(crate) fn check_cells(r: &NodeRef, cells: &Cells) -> Result<()> {
     require(cells.len() == r.profile.slots(), "invalid vector width")?;
-    check_vector(r, cells.iter(), budget)
+    check_vector(r, cells.iter())
 }
 pub(crate) fn check_vector<'a>(
     r: &NodeRef,
     cells: impl Iterator<Item = &'a Vec<u8>>,
-    budget: &mut usize,
 ) -> Result<()> {
-    *budget = budget
-        .checked_sub(24 * r.profile.slots())
-        .ok_or("node budget")?;
     for (slot, c) in cells.enumerate() {
-        *budget = budget.checked_sub(c.len()).ok_or("node budget")?;
         match c.first() {
             None => (),
             Some(1) if r.layout == Layout::Map => {
@@ -284,7 +273,6 @@ impl State {
                 payload_cid: self.payload_cid.clone(),
             },
             h: height(count, d.vc_profile),
-            budget: &AtomicUsize::new(MAX_BYTES),
         };
         d.root(&builder.build(items, 0)?)
     }
@@ -295,7 +283,6 @@ struct Builder<'a> {
     out: &'a mut dyn Updater,
     meta: Metadata,
     h: usize,
-    budget: &'a AtomicUsize,
 }
 
 // Preserve every logical write, including repeated identical List pages.
@@ -344,7 +331,6 @@ impl Builder<'_> {
         // thread. Replay depth-first in slot order regardless of scheduling.
         for chunk in branches.chunks(32) {
             let h = self.h;
-            let budget = self.budget;
             let results = parallel::map(chunk.len(), |j| -> Result<_> {
                 let (i, group) = chunk[j];
                 let mut staged = Staged::default();
@@ -354,7 +340,6 @@ impl Builder<'_> {
                     out: &mut staged,
                     meta: Metadata::default(),
                     h,
-                    budget,
                 };
                 let commitment = child.build(group, depth + 1)?;
                 Ok((i, commitment, staged))
@@ -373,14 +358,7 @@ impl Builder<'_> {
             profile: p,
             commitment: vec![],
         };
-        // A single logical byte limit covers all outstanding subtrees.
-        let mut left = MAX_BYTES;
-        check_cells(&r, &cells, &mut left)?;
-        self.budget
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
-                b.checked_sub(MAX_BYTES - left)
-            })
-            .map_err(|_| "node budget")?;
+        check_cells(&r, &cells)?;
         r.commitment = self.execution.commit(p, &cells)?;
         let commitment = r.commitment.clone();
         self.out.put_node(r, Arc::new(cells))?;
@@ -403,7 +381,6 @@ impl Execution {
             state: State::new(d),
             source,
             max_bindings,
-            budget: MAX_BYTES,
             h: 0,
             seen: Nodes::default(),
         };
@@ -420,7 +397,6 @@ struct Snapshot<'a> {
     state: State,
     source: &'a dyn Lookup,
     max_bindings: usize,
-    budget: usize,
     h: usize,
     seen: Nodes,
 }
@@ -428,7 +404,7 @@ impl Snapshot<'_> {
     fn visit(&mut self, r: NodeRef, depth: usize, offset: u128) -> Result<()> {
         let p = r.profile;
         let cells = self.source.get_node(&r)?;
-        check_cells(&r, &cells, &mut self.budget)?;
+        check_cells(&r, &cells)?;
         self.seen.put_node(r.clone(), cells.clone())?;
         let list = r.layout == Layout::List;
         if list && depth == 0 {
@@ -444,6 +420,9 @@ impl Snapshot<'_> {
             },
             "invalid node depth",
         )?;
+        // Each non-root subtree in a canonical tree must contribute a binding.
+        // Reject empty branches before following repeated references further.
+        let start = self.state.entries.len();
         let base = usize::from(list && depth == 0);
         for (i, c) in cells
             .iter()
@@ -474,7 +453,10 @@ impl Snapshot<'_> {
                 self.state.insert(label, cid)
             }
         }
-        Ok(())
+        require(
+            depth == 0 || self.state.entries.len() > start,
+            "empty subtree",
+        )
     }
 }
 

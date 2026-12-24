@@ -1,4 +1,4 @@
-//! Reject expanded array work before allocating typed collections. The second
+//! Verify wire array shapes before allocating typed collections. The second
 //! pass enforces the exact struct fields, canonical scalar encodings and types.
 use crate::{query::Budget, Result};
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
@@ -33,14 +33,7 @@ impl<'de> Visitor<'de> for Field<'_> {
     fn visit_str<E: Error>(self, v: &str) -> std::result::Result<(), E> {
         if matches!(
             self.name,
-            "label"
-                | "steps[]"
-                | "reference"
-                | "cells[]"
-                | "cell"
-                | "metadata"
-                | "proof"
-                | "metadata_proof"
+            "label" | "steps[]" | "cell" | "metadata" | "proof" | "metadata_proof"
         ) {
             let n = v.len() / 4 * 3
                 - usize::from(v.len() >= 4 && v.ends_with('='))
@@ -73,11 +66,11 @@ impl<'de> Visitor<'de> for Field<'_> {
             "steps" => (256, 24, 0),
             "results" => (256, 128, 0),
             "segments" => (65536, 128, 0),
-            "candidates" => (4096, 24, 0),
-            "changes" | "entries" => (1 << 20, 24, 0),
-            "cells" => (4096, 24, 0),
+            "candidates" => (4096, 0, 0),
+            "changes" | "entries" => (1 << 20, 0, 0),
+            "cells" => (4096, 0, 0),
             "nodes" if self.parent == "proof" => (256, 0, 1),
-            "nodes" => (crate::MAX_BYTES / 48, 48, 0),
+            "nodes" => (usize::MAX, 0, 0),
             _ => return Err(S::Error::custom("unexpected array")),
         };
         let item = format!("{}[]", self.name);
@@ -94,7 +87,9 @@ impl<'de> Visitor<'de> for Field<'_> {
             if count > max {
                 return Err(S::Error::custom("array limit"));
             }
-            self.budget.reserve(nodes, cost).map_err(S::Error::custom)?;
+            if nodes != 0 || cost != 0 {
+                self.budget.reserve(nodes, cost).map_err(S::Error::custom)?;
+            }
         }
         Ok(())
     }

@@ -49,7 +49,6 @@ struct Stored {
     parts: Arc<Blocks>,
     flat: Arc<OnceLock<Arc<Cells>>>,
     occurrences: usize,
-    bytes: usize,
     charge: u64,
 }
 
@@ -60,7 +59,6 @@ pub(super) struct Index {
     pub entries: RedBlackTreeMapSync<Coordinate, Entry>,
     pub payload: Option<Cid>,
     nodes: HashTrieMapSync<NodeRef, Stored>,
-    bytes: usize,
     vectors: u64,
     bindings: u64,
 }
@@ -88,10 +86,8 @@ impl Updater for Index {
 impl Index {
     fn put_blocks(&mut self, key: NodeRef, cells: Blocks) -> Result<()> {
         let content = cells.iter().map(Vec::len).sum::<usize>();
-        let bytes = 24 * key.profile.slots() + content;
         let charge =
             256 + 32 * key.profile.slots() as u64 + 2 * (key.profile.width() + content) as u64;
-        self.bytes += bytes;
         self.vectors += charge;
         if let Some(node) = self.nodes.get_mut(&key) {
             require(*node.parts == cells, "conflicting materialization")?;
@@ -103,7 +99,6 @@ impl Index {
                     parts: Arc::new(cells),
                     flat: Arc::default(),
                     occurrences: 1,
-                    bytes,
                     charge,
                 },
             );
@@ -123,7 +118,6 @@ impl Index {
             entries: RedBlackTreeMapSync::new_sync(),
             payload: state.payload_cid.clone(),
             nodes: HashTrieMapSync::new_sync(),
-            bytes: 0,
             vectors: 0,
             bindings: 0,
         };
@@ -176,6 +170,10 @@ impl Index {
     pub fn nodes(&self) -> impl Iterator<Item = (&NodeRef, &Arc<Cells>)> {
         self.nodes.iter().map(|(r, n)| (r, n.cells()))
     }
+    pub fn vector(&self, key: &NodeRef) -> Result<impl Iterator<Item = &Vec<u8>>> {
+        let node = self.nodes.get(key).ok_or("missing writer node")?;
+        Ok(node.parts.iter())
+    }
     pub fn node_count(&self) -> usize {
         self.nodes.size()
     }
@@ -185,7 +183,6 @@ impl Index {
     }
     fn take(&mut self, r: &NodeRef) -> Result<Arc<Blocks>> {
         let node = self.nodes.get_mut(r).ok_or("missing previous vector")?;
-        self.bytes -= node.bytes;
         self.vectors -= node.charge;
         let cells = node.parts.clone();
         node.occurrences -= 1;
@@ -223,11 +220,7 @@ impl Index {
             cells[0] = Metadata::default().cell();
             root = root.child(&self.store(&root, cells)?)?;
         }
-        // During contraction the discarded levels contain only a link each.
-        // Charge the final, reachable set separately below.
-        let mut budget = MAX_BYTES
-            + before.saturating_sub(h) * (24 * d.vc_profile.slots() + 1 + d.vc_profile.width());
-        let mut cell = self.patch(Some(root.clone()), &changed, 0, h.max(before), &mut budget)?;
+        let mut cell = self.patch(Some(root.clone()), &changed, 0, h.max(before))?;
         if h < before {
             let top = self.release(&root.child(&cell)?)?;
             let mut child = top[1].clone();
@@ -244,7 +237,6 @@ impl Index {
             cells[0] = top[0].clone();
             cell = self.store(&root, cells)?;
         }
-        require(self.bytes <= MAX_BYTES, "node budget")?;
         let root = d.root(&cell[1..])?;
         Ok(Writer::from_index(self, root, Some(base)))
     }
@@ -257,7 +249,6 @@ impl Index {
         mut keys: &[Coordinate],
         depth: usize,
         h: usize,
-        budget: &mut usize,
     ) -> Result<Vec<u8>> {
         let d = self.descriptor;
         let p = d.vc_profile;
@@ -289,9 +280,9 @@ impl Index {
             keys = rest;
             let old = &cells[i];
             cells[i] = if old.first() == Some(&2) {
-                self.patch(Some(r.child(old)?), group, depth + 1, h, budget)?
+                self.patch(Some(r.child(old)?), group, depth + 1, h)?
             } else if list && depth < h {
-                self.patch(None, group, depth + 1, h, budget)?
+                self.patch(None, group, depth + 1, h)?
             } else {
                 // Splitting a compressed Map leaf must retain its old key if
                 // it was not explicitly edited in this group.
@@ -314,7 +305,7 @@ impl Index {
                         let e = self.entries.get(k).ok_or("missing binding")?;
                         leaf(d.layout, &e.label, &e.target)
                     }
-                    _ => self.patch(None, &live, depth + 1, h, budget)?,
+                    _ => self.patch(None, &live, depth + 1, h)?,
                 }
             };
         }
@@ -327,7 +318,7 @@ impl Index {
                 return Ok(one.clone());
             }
         }
-        check_vector(&r, cells.iter(), budget)?;
+        check_vector(&r, cells.iter())?;
         let commitment = match (old, prior) {
             (Some(r), Some(before)) => {
                 self.execution

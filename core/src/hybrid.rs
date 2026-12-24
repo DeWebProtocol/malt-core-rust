@@ -45,7 +45,6 @@ enum Channel<'a> {
         execution: &'a Execution,
         src: &'a dyn Lookup,
         out: Vec<u8>,
-        remaining: usize,
         budget: Budget,
     },
     Read(Reader<&'a mut dyn Read>),
@@ -62,9 +61,9 @@ impl Channel<'_> {
     }
     fn get(&mut self, r: &NodeRef) -> Result<Option<Arc<Cells>>> {
         match self {
-            Self::Write { src, remaining, .. } => {
+            Self::Write { src, .. } => {
                 let cells = src.get_node(r)?;
-                check_cells(r, &cells, remaining)?;
+                check_cells(r, &cells)?;
                 Ok(Some(cells))
             }
             Self::Read(_) => Ok(None),
@@ -493,7 +492,6 @@ impl Execution {
             execution: self,
             src,
             out,
-            remaining: MAX_BYTES,
             budget,
         };
         let (Channel::Write { out, .. }, _) =

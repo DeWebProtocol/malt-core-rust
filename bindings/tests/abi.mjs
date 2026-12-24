@@ -107,6 +107,30 @@ if (process.env.MALT_TEST_WASM_PRECOMPUTE === '1') {
     run(15, q, proof)
     assert.equal(JSON.parse(decode(run(3, json(state)))).root, root)
     console.log('WASM table integrity, retained handle and proof parity passed')
+
+    // Two distinct labels under each first-level slot create 640 sparse
+    // children. The old estimated work limit rejected our own output.
+    const sparse = { descriptor: { layout: 1, derivation_profile: 1, vc_profile: 1 }, entries: [] }
+    for (let slot = 0; slot < 640; slot++) {
+      for (const digit of [0, 1]) {
+        const label = Buffer.alloc(32)
+        label.writeUIntBE((slot << 12) + digit, 0, 3)
+        sparse.entries.push({ label: label.toString('base64'), target: { '/': 'bafkqaaa' } })
+      }
+    }
+    const input = json(sparse)
+    const encoded = run(1, input)
+    const candidate = JSON.parse(decode(encoded))
+    assert.equal(candidate.nodes.length, 641)
+    assert.equal(JSON.parse(decode(run(2, encoded, input))).root, candidate.root)
+    const imported = JSON.parse(decode(run(4, encoded)))
+    assert(Buffer.from(run(6, text(imported.handle))).equals(encoded))
+    run(7, text(imported.handle))
+    const batch = json({ profile: 'malt.authentication-batch/3', base: candidate.root,
+      root: candidate.root, transaction_id: 'review', candidates: [candidate] })
+    // Digest from the Go v0.0.13 Writer.
+    assert.equal(decode(run(9, batch)), 'fb66a9c8591ef07bd23b8b8cb69d7bd2983124fb108f4f646348585726ed8973')
+    console.log('WASM sparse Map update, round trip and Go batch digest passed')
   } finally {
     api.malt_free(writer)
   }

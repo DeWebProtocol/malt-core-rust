@@ -32,6 +32,19 @@ jobs:
           rustup toolchain install 1.92.0 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
           rustup override set 1.92.0
       - run: cargo fmt -p malt-core -p malt-host -p malt-cuda --check
+      - name: Exercise the Rust writer with pinned malt-ts in Chrome
+        timeout-minutes: 15
+        env:
+          MALT_TS_REV: ae9b2bb1810970b53d0803fb149dc6dc98274eac
+          GOWORK: 'off'
+        run: |
+          ts="$RUNNER_TEMP/malt-ts"
+          git init --object-format=sha1 "$ts"
+          git -C "$ts" fetch --no-tags --depth=1 https://github.com/DeWebProtocol/malt-ts.git "$MALT_TS_REV"
+          test "$(git -C "$ts" rev-parse FETCH_HEAD)" = "$MALT_TS_REV"
+          git -C "$ts" checkout --detach FETCH_HEAD
+          node "$ts/scripts/build-rust-kzg.mjs" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/rust-writer"
+          CHROME="$(command -v google-chrome)" node "$ts/scripts/test-rust-kzg.mjs" "$RUNNER_TEMP/rust-writer"
       - run: cargo clippy --locked -p malt-core -p malt-host -p malt-cuda --all-targets --all-features -- -D warnings
       - run: cargo test --locked --release
       - run: cargo test --locked --release -p malt-cuda

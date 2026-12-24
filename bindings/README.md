@@ -38,7 +38,10 @@ constructor are optional extensions to ABI 1.
 The test script runs [a C caller](tests/native.c) and [a Node caller](tests/abi.mjs).
 Load `target/release/libmalt_host.so` in a trusted native process. Instantiate
 `target/wasm32-unknown-unknown/release/malt_host.wasm` with an empty import
-object in a Worker. The module owns and exports its linear memory.
+object in a Worker. The module owns and exports its linear memory. Contexts retain handles
+until discard, clear or free. Applications should bound concurrent input
+and release unused handles. The 96 MiB byte limit on each argument and
+JSON output does not bound total heap use.
 
 1. Allocate one context with `malt_new` per independent session. Serialize
    calls on a context. Keep the pointer private to the host.
@@ -58,7 +61,8 @@ writer's Root and use only its local vector set. For traversal across
 independent materializations, use Rust's `query::execute_with_roots`.
 MALT_VERIFY_PROOF checks the exact binary evidence against a caller-selected
 request. Batch validation checks all candidate materializations. Receipt
-validation acknowledges the structurally valid batch digest.
+validation acknowledges the structurally valid batch digest. A KZG Worker
+can check an IPA receipt as well. Unknown profile identifiers are rejected.
 
 ## Consumer checks
 

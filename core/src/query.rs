@@ -257,7 +257,6 @@ impl Job {
 
 struct Work<'a> {
     execution: &'a Execution,
-    bytes: usize,
     prepared: HashMap<NodeRef, commitment::Prepared>,
     proofs: HashMap<Slot, Vec<u8>>,
 }
@@ -265,7 +264,6 @@ impl<'a> Work<'a> {
     fn new(execution: &'a Execution) -> Self {
         Self {
             execution,
-            bytes: 0,
             prepared: HashMap::new(),
             proofs: HashMap::new(),
         }
@@ -275,9 +273,7 @@ impl<'a> Work<'a> {
             return Ok(prepared.cells.clone());
         }
         let cells = src.get_node(r)?;
-        let mut left = MAX_BYTES - self.bytes;
-        check_cells(r, &cells, &mut left)?;
-        self.bytes = MAX_BYTES - left;
+        check_cells(r, &cells)?;
         self.prepared.insert(
             r.clone(),
             self.execution
@@ -394,7 +390,7 @@ pub fn prove(root: &Cid, label: &[u8], src: &dyn Lookup) -> Result<Binding> {
 /// Results include duplicates and absences. Each binding can be verified
 /// independently. Prepared nodes and openings are dropped after this call.
 ///
-/// The batch shares the materialization and expanded proof limits used by
+/// The batch shares the expanded proof limits used by
 /// range queries. Invalid labels or unavailable nodes fail the whole batch.
 pub fn prove_many(
     root: &Cid,

@@ -50,7 +50,7 @@ embed read-only public tables on native targets. The latter enables
 pinned parameters and libraries used at runtime. Entries contain explicit
 little-endian Montgomery limbs, independent of native struct padding.
 The tables increase build time and binary size. They contain no caller
-data and are separate from the per-tree materialization budget.
+data and are shared across trees.
 
 * The native default is `KzgProfile::Precomputed` when `kzg-precompute` is
   enabled. Constructing the default execution does not build or copy the
@@ -108,7 +108,7 @@ data and are separate from the per-tree materialization budget.
   WebAssembly always skips the native prover tables.
 
 Full builds split work at the root and stage up to 32 child branches at
-a time. All branches share the original logical byte budget. The caller
+a time. The caller
 receives writes in depth-first slot order, including repeated pages.
 Proof generation reads the requested path on the caller thread before
 opening its vectors. Verification checks the route and then authenticates
@@ -160,9 +160,21 @@ The cache does not carry over to an unrelated request.
   and check every loaded source commitment before deriving a candidate.
   Truncation visits removed bindings. Height changes move List metadata
   between root levels. Complete state replacement still compares all
-  bindings. Export and the first state projection materialize a full view.
-  Session limits charge shared subtrees by logical occurrence and do not
-  bound process RSS. Import checks the entire canonical materialization.
+  bindings. The first state projection materializes the entries. Host
+  export writes sorted vectors one at a time into the JSON buffer. Native
+  callers can stream the same data to a sink with `Writer::write_candidate`. Import
+  compares candidate cells directly with indexed blocks. Typed
+  `Writer::export` still constructs a complete candidate.
+* The 96 MiB JSON limit applies to actual input and output bytes. Tree
+  construction, edits and candidate validation no longer reject sparse
+  trees based on estimated bytes per slot. The host still decodes the
+  input document in memory. The application controls concurrency, request
+  sizes and retained handles. `Session::default` has no application quota.
+  `Session::new` allows explicit retention limits, charging shared
+  subtrees by logical occurrence. Wire schema constraints still apply.
+* Scoped Workers check the selected backend for computation, including
+  full batch validation. Receipt checks bind a batch digest independently
+  of the active Worker. Descriptors must identify a supported profile.
 * Object references use graph-local IDs and explicit tagged fields. Use one
   graph per snapshot history. The object layer reserves the payload label.
   Primitive Map labels remain opaque. Storage implementations should use

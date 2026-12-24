@@ -157,23 +157,10 @@ impl Candidate {
         )?;
         Ok(root)
     }
-    fn reserve_storage(&self, budget: &mut query::Budget) -> Result<()> {
-        require(self.state.entries.len() <= 1 << 20, "too many entries")?;
-        for entry in &self.state.entries {
-            budget.reserve(0, 24 + entry.label.len())?;
-        }
-        for node in &self.nodes {
-            budget.reserve(0, 48 + node.reference.len() + 24 * node.cells.len())?;
-            for cell in node.cells.iter().flatten() {
-                budget.reserve(0, cell.0.len())?;
-            }
-        }
-        Ok(())
-    }
-    /// Check candidate shape and decoded storage before allocating the wire output.
+    /// Validate the candidate shape before encoding its wire representation.
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate_structure()?;
-        self.reserve_storage(&mut query::Budget::default())?;
+        require(self.state.entries.len() <= 1 << 20, "too many entries")?;
         json::encode(self)
     }
     pub fn import(&self) -> Result<Writer> {
@@ -189,12 +176,9 @@ impl Candidate {
         let mut seen = HashSet::new();
         for n in &self.nodes {
             let r = NodeRef::from_bytes(&n.reference)?;
-            let cells = w.index.get_node(&r)?;
-            require(
-                seen.insert(r) && n.cells.len() == cells.len(),
-                "duplicate or mis-sized vector",
-            )?;
-            for (raw, expected) in n.cells.iter().zip(cells.iter()) {
+            let cells = w.index.vector(&r)?;
+            require(seen.insert(r), "duplicate vector")?;
+            for (raw, expected) in n.cells.iter().zip(cells) {
                 let bytes = raw.as_ref().map_or(&[][..], |c| c.0.as_slice());
                 require(bytes == expected, "incorrect candidate cell")?
             }
@@ -270,18 +254,61 @@ impl Writer {
             state: Arc::default(),
         }
     }
-    pub fn export(&self) -> Candidate {
+    // The encoded form sorts by canonical reference bytes. Keep only these
+    // keys and borrowed iterators while serializing one vector at a time.
+    fn sorted_vectors(&self) -> impl Iterator<Item = Vector> + '_ {
         let mut nodes: Vec<_> = self
             .index
             .vectors()
-            .map(|(r, cells)| Vector {
-                reference: r.bytes().expect("validated reference"),
-                cells: cells
-                    .map(|c| (!c.is_empty()).then(|| Bytes(c.clone())))
-                    .collect(),
-            })
+            .map(|(r, cells)| (r.bytes().expect("validated reference"), cells))
             .collect();
-        nodes.sort_by(|a, b| a.reference.cmp(&b.reference));
+        nodes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        nodes.into_iter().map(|(reference, cells)| Vector {
+            reference,
+            cells: cells
+                .map(|c| (!c.is_empty()).then(|| Bytes(c.clone())))
+                .collect(),
+        })
+    }
+    /// Write the same JSON as export().encode() without a dense candidate copy.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        json::encode(&self.candidate_view())
+    }
+    /// Stream candidate JSON to a caller-managed sink. The sink controls the
+    /// byte limit and may contain a partial document if writing fails.
+    pub fn write_candidate(&self, sink: impl std::io::Write) -> std::io::Result<()> {
+        serde_json::to_writer(sink, &self.candidate_view())?;
+        Ok(())
+    }
+    fn candidate_view(&self) -> impl Serialize + '_ {
+        struct Nodes<'a>(&'a Writer);
+        impl Serialize for Nodes<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.sorted_vectors())
+            }
+        }
+        #[derive(Serialize)]
+        struct View<'a> {
+            #[serde(skip_serializing_if = "str::is_empty")]
+            previous: &'a str,
+            profile: &'static str,
+            root: String,
+            state: &'a State,
+            nodes: Nodes<'a>,
+        }
+        View {
+            previous: &self.previous,
+            profile: CANDIDATE,
+            root: self.root.to_string(),
+            state: self.state(),
+            nodes: Nodes(self),
+        }
+    }
+    pub fn export(&self) -> Candidate {
+        let nodes = self.sorted_vectors().collect();
         Candidate {
             profile: CANDIDATE.into(),
             root: self.root.to_string(),
@@ -498,6 +525,8 @@ pub struct Handle {
     pub root: String,
 }
 /// A session requires exclusive access for edits. IDs are never recycled.
+/// Default sessions have no application quota. Hosts can opt into a handle
+/// count and an estimated retention quota with Session::new.
 pub struct Session {
     max: usize,
     limit: u64,
@@ -507,7 +536,7 @@ pub struct Session {
 }
 impl Default for Session {
     fn default() -> Self {
-        Self::new(64, 64 << 20)
+        Self::new(usize::MAX, u64::MAX)
     }
 }
 impl Session {
@@ -553,30 +582,10 @@ impl Session {
 }
 
 #[test]
-fn candidate_storage_charges_entries_references_and_cells() {
+fn candidate_wire_roundtrip() {
     let mut state = State::new(Descriptor::map(Profile::Ipa256));
     state.insert(b"x", Cid::raw(b"target"));
     let candidate = Writer::build(state).unwrap().export();
-    let node = &candidate.nodes[0];
-    let used = 24
-        + 1
-        + 48
-        + node.reference.len()
-        + 24 * 256
-        + node
-            .cells
-            .iter()
-            .flatten()
-            .map(|c| c.0.len())
-            .sum::<usize>();
-    for remaining in [used, used - 1] {
-        let mut budget = query::Budget::default();
-        budget.reserve(0, MAX_BYTES - remaining).unwrap();
-        assert_eq!(
-            candidate.reserve_storage(&mut budget).is_ok(),
-            remaining == used
-        );
-    }
     assert_eq!(
         json::decode::<Candidate>(&candidate.encode().unwrap()).unwrap(),
         candidate

@@ -100,23 +100,21 @@ impl<T: ArcLookup> Lookup for Encoded<T> {
             "missing vector width",
         )?;
         let mut cells = vec![vec![]; r.profile.slots()];
-        let mut left = MAX_BYTES - 24 * cells.len();
         for (key, cid) in values {
             let i = slot_index(&key, &prefix)
                 .filter(|&i| i < cells.len())
                 .ok_or("unexpected ArcSet keys")?;
             let raw = extract(&cid)?;
             require(!raw.is_empty(), "explicit empty cell")?;
-            left = left.checked_sub(raw.len()).ok_or("vector budget")?;
             cells[i] = raw.to_vec();
         }
-        check_cells(r, &cells, &mut MAX_BYTES.clone())?;
+        check_cells(r, &cells)?;
         Ok(Arc::new(cells))
     }
 }
 impl<T: ArcUpdater> Updater for Encoded<T> {
     fn put_node(&mut self, r: NodeRef, cells: Arc<Cells>) -> Result<()> {
-        check_cells(&r, &cells, &mut MAX_BYTES.clone())?;
+        check_cells(&r, &cells)?;
         let prefix = prefix(&r)?;
         let mut values = ArcSet::from([(format!("{prefix}width"), carrier(&width(&r))?)]);
         for (i, cell) in cells.iter().enumerate() {

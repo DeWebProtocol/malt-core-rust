@@ -129,8 +129,6 @@ struct Edit<'a> {
     source: &'a dyn Lookup,
     loaded: Nodes,
     pending: Nodes,
-    reads: usize,
-    writes: usize,
 }
 
 impl<'a> Edit<'a> {
@@ -143,20 +141,16 @@ impl<'a> Edit<'a> {
             source,
             loaded: Nodes::default(),
             pending: Nodes::default(),
-            reads: MAX_BYTES,
-            writes: MAX_BYTES,
         })
     }
 
-    // Validate the commitment once. Charge repeated logical pages separately
-    // and give each edit its own copy even when two positions share a NodeRef.
+    // Validate each commitment once, including pages shared across positions.
     fn load(&mut self, r: &NodeRef) -> Result<Arc<Cells>> {
         if let Some(c) = self.pending.0.get(r).or_else(|| self.loaded.0.get(r)) {
-            check_cells(r, c, &mut self.reads)?;
             return Ok(c.clone());
         }
         let cells = self.source.get_node(r)?;
-        check_cells(r, &cells, &mut self.reads)?;
+        check_cells(r, &cells)?;
         require(
             self.execution.commit(r.profile, &cells)? == r.commitment,
             "incorrect vector commitment",
@@ -166,7 +160,7 @@ impl<'a> Edit<'a> {
     }
 
     fn stage(&mut self, cells: Cells, previous: Option<&NodeRef>) -> Result<NodeRef> {
-        check_cells(&self.root, &cells, &mut self.writes)?;
+        check_cells(&self.root, &cells)?;
         let r = NodeRef {
             commitment: match previous.and_then(|r| {
                 self.loaded
@@ -291,18 +285,15 @@ impl<'a> Edit<'a> {
             [(_, e)] => Ok(leaf(Layout::Map, &e.label, &e.target)),
             _ => {
                 let entries: Vec<_> = live.iter().map(|(k, e)| (*k, e)).collect();
-                let budget = AtomicUsize::new(self.writes);
                 let mut builder = Builder {
                     execution: self.execution,
                     d,
                     out: &mut self.pending,
                     meta: Metadata::default(),
                     h: 0,
-                    budget: &budget,
                 };
                 let mut cell = vec![2];
                 cell.extend(builder.build(&entries, depth + 1)?);
-                self.writes = budget.into_inner();
                 Ok(cell)
             }
         }
