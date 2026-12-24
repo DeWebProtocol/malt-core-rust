@@ -84,21 +84,30 @@ pub(crate) fn open(values: &[Fr], i: usize) -> Result<Vec<u8>> {
         .map_err(|e| *e)?;
     let base = bases()?;
     let z = domain();
-    let indices: Vec<_> = (0..values.len())
+    let mut indices: Vec<_> = (0..values.len())
         .filter(|&j| j != i && !values[j].is_zero())
         .collect();
     let mut coeff: Vec<_> = indices.iter().map(|&j| z[j] - z[i]).collect();
     batch_inversion(&mut coeff);
-    let mut b = Vec::new();
     let mut diagonal = Fr::zero();
-    for (j, a) in indices.into_iter().zip(&mut coeff) {
-        b.push(base[j]);
+    for (&j, a) in indices.iter().zip(&mut coeff) {
         *a *= values[j];
         diagonal -= *a * z[j];
     }
     // The queried term uses the precomputed opening of its unit polynomial.
-    b.extend([base[i], units[i]]);
-    coeff.extend([diagonal / z[i], values[i]]);
+    indices.push(i);
+    coeff.push(diagonal / z[i]);
+    #[cfg(all(
+        feature = "native-kzg",
+        feature = "prover-precompute",
+        not(target_family = "wasm")
+    ))]
+    if indices.len() >= 24 {
+        return backend::precomputed::opening(base, &indices, &coeff, units[i], values[i]);
+    }
+    let mut b: Vec<_> = indices.into_iter().map(|j| base[j]).collect();
+    b.push(units[i]);
+    coeff.push(values[i]);
     msm(&b, &coeff)
 }
 fn verifier_key() -> Result<&'static [u8]> {
@@ -112,4 +121,30 @@ fn verifier_key() -> Result<&'static [u8]> {
 pub(crate) fn parameters() -> Result<&'static [u8]> {
     bases()?;
     Ok(include_bytes!("../parameters/trusted_setup_writer.bin"))
+}
+
+#[cfg(all(
+    test,
+    feature = "native-kzg",
+    feature = "prover-precompute",
+    not(target_family = "wasm")
+))]
+#[test]
+fn shifted_basis_matches_full_width_msm() -> Result<()> {
+    let base = bases()?;
+    for n in [24, 64, 257, 1024, 4096] {
+        let indices: Vec<_> = (0..n).map(|j| (j * 73) % 4096).collect();
+        let mut points: Vec<_> = indices.iter().map(|&j| base[j]).collect();
+        let mut values: Vec<_> = indices.iter().map(|j| scalar(&j.to_le_bytes())).collect();
+        values[0] = -Fr::ONE;
+        values[1] = Fr::zero();
+        values[2] = Fr::ONE;
+        let unit = base[17];
+        let y = -Fr::ONE;
+        let proof = backend::precomputed::opening(base, &indices, &values, unit, y)?;
+        points.push(unit);
+        values.push(y);
+        assert_eq!(proof, msm(&points, &values)?);
+    }
+    Ok(())
 }

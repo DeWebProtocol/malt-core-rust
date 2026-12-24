@@ -81,25 +81,35 @@ fn msm(g: &[Point], a: &[Fr]) -> Group {
 fn dot(a: &[Fr], b: &[Fr]) -> Fr {
     a.iter().zip(b).map(|(x, y)| *x * y).sum()
 }
+// These tables contain only multiples of the checked public parameters.
+// A sparse writer and the native prover share the same table for a slot.
+#[cfg(any(
+    feature = "ipa-precompute",
+    all(feature = "prover-precompute", not(target_family = "wasm"))
+))]
+fn fixed_table(
+    bases: &[Point],
+    i: usize,
+) -> &'static ark_ec::scalar_mul::BatchMulPreprocessing<Group> {
+    use ark_ec::scalar_mul::BatchMulPreprocessing;
+    static TABLES: [OnceLock<BatchMulPreprocessing<Group>>; 256] = [const { OnceLock::new() }; 256];
+    if let Some(table) = TABLES[i].get() {
+        return table;
+    }
+    // Building a table schedules Rayon work. Keep it outside the lock.
+    let table = BatchMulPreprocessing::new(bases[i].into(), 1);
+    TABLES[i].get_or_init(|| table)
+}
+
 pub(crate) fn commit(cells: &[Vec<u8>]) -> Result<Vec<u8>> {
     let bases = bases()?;
     // Lazy fixed-base tables are opt-in for repeated sparse writer workloads.
     // Keep the dense variable-base MSM and all verifier paths independent.
     #[cfg(feature = "ipa-precompute")]
     if cells.iter().filter(|c| !c.is_empty()).take(9).count() <= 8 {
-        use ark_ec::scalar_mul::BatchMulPreprocessing;
-        static TABLES: [OnceLock<BatchMulPreprocessing<Group>>; 256] =
-            [const { OnceLock::new() }; 256];
         let mut sum = Group::zero();
         for (i, c) in cells.iter().enumerate().filter(|(_, c)| !c.is_empty()) {
-            // Never wait on a OnceLock while its initializer schedules Rayon work.
-            let table = if let Some(table) = TABLES[i].get() {
-                table
-            } else {
-                let table = BatchMulPreprocessing::new(bases[i].into(), 1);
-                TABLES[i].get_or_init(|| table)
-            };
-            sum += table.batch_mul(&[scalar(c)])[0];
+            sum += fixed_table(bases, i).batch_mul(&[scalar(c)])[0];
         }
         return Ok(encode(sum.into_affine()));
     }
@@ -172,10 +182,81 @@ fn coefficients(t: Fr) -> Vec<Fr> {
     }
     b
 }
+// Include the inner product term in the same MSM as the vector.
+fn side(g: &[Point], a: &[Fr], q: Point, v: Fr) -> Vec<u8> {
+    let (points, scalars): (Vec<_>, Vec<_>) = g
+        .iter()
+        .copied()
+        .zip(a.iter().copied())
+        .chain([(q, v)])
+        .filter(|(_, s)| !s.is_zero())
+        .unzip();
+    encode(msm(&points, &scalars).into_affine())
+}
+
+// Evaluate a common scalar against a range of public bases. Each digit
+// selects the corresponding multiple in arkworks' fixed-base table.
+#[cfg(all(feature = "prover-precompute", not(target_family = "wasm")))]
+mod precomputed {
+    use super::*;
+    fn digits(s: Fr) -> Vec<usize> {
+        let width = ark_ec::scalar_mul::BatchMulPreprocessing::<Group>::compute_window_size(1);
+        s.into_bigint()
+            .to_bits_le()
+            .chunks(width)
+            .map(|bits| {
+                bits.iter()
+                    .rev()
+                    .fold(0, |acc, &b| 2 * acc + usize::from(b))
+            })
+            .collect()
+    }
+    fn mul(bases: &[Point], i: usize, digits: &[usize]) -> Group {
+        let mut result = Group::zero();
+        for (row, &digit) in fixed_table(bases, i).table.iter().zip(digits) {
+            if digit != 0 {
+                result += row[digit];
+            }
+        }
+        result
+    }
+
+    pub(super) fn fold(bases: &[Point], left: &[Point], inv: Fr, first: Fr) -> Vec<Group> {
+        let d = digits(inv);
+        match left.len() {
+            128 => parallel::map(128, |i| left[i] + mul(bases, i + 128, &d)),
+            64 => {
+                // The right half after the first fold is G[i+64] +
+                // first * G[i+192]. Reuse both original fixed bases.
+                let product = digits(first * inv);
+                parallel::map(64, |i| {
+                    left[i] + mul(bases, i + 64, &d) + mul(bases, i + 192, &product)
+                })
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn fold_basis(g: &[Point], inv: Fr, first: Fr, original: &[Point]) -> Vec<Point> {
+    let (gl, gr) = g.split_at(g.len() / 2);
+    #[cfg(all(feature = "prover-precompute", not(target_family = "wasm")))]
+    if gl.len() >= 64 {
+        return Group::normalize_batch(&precomputed::fold(original, gl, inv, first));
+    }
+    #[cfg(not(all(feature = "prover-precompute", not(target_family = "wasm"))))]
+    let _ = (first, original);
+    let ctx = ark_ec::scalar_mul::wnaf::WnafContext::new(4);
+    let folded = parallel::map(gl.len(), |i| ctx.mul(Group::from(gr[i]), &inv) + gl[i]);
+    Group::normalize_batch(&folded)
+}
+
 fn prove_ipa(mut tr: Transcript, c: Point, t: Fr, mut a: Vec<Fr>) -> Result<Vec<u8>> {
     let mut b = coefficients(t);
-    let q = tr.start(c, t, dot(&a, &b));
-    let mut g = bases()?.to_vec();
+    let q = tr.start(c, t, dot(&a, &b)).into_affine();
+    let original = bases()?;
+    let mut first = Fr::ONE;
+    let mut g = original.to_vec();
     let mut left = Vec::new();
     let mut right = Vec::new();
     while a.len() > 1 {
@@ -184,14 +265,19 @@ fn prove_ipa(mut tr: Transcript, c: Point, t: Fr, mut a: Vec<Fr>) -> Result<Vec<
         let (bl, br) = b.split_at(n);
         let (gl, gr) = g.split_at(n);
         let (l, r) = parallel::join(
-            || encode((msm(gl, ar) + q * dot(ar, bl)).into_affine()),
-            || encode((msm(gr, al) + q * dot(al, br)).into_affine()),
+            || side(gl, ar, q, dot(ar, bl)),
+            || side(gr, al, q, dot(al, br)),
         );
         let (x, inv) = tr.round(&l, &r)?;
         left.extend(l);
         right.extend(r);
-        let folded = parallel::map(n, |i| gl[i] + gr[i] * inv);
-        g = Group::normalize_batch(&folded);
+        // The final round emits only the folded scalar.
+        if n > 1 {
+            g = fold_basis(&g, inv, first, original);
+            if n == 128 {
+                first = inv;
+            }
+        }
         a = (0..n).map(|i| al[i] + ar[i] * x).collect();
         b = (0..n).map(|i| bl[i] + br[i] * inv).collect();
     }
@@ -325,4 +411,27 @@ pub(crate) fn batch_verify(
     let (mut tr, powers) = batch(root, indices, &y);
     let (t, coeff, point) = aggregate(&mut tr, c, d, indices, powers)?;
     check_ipa(tr, point, t, dot(&coeff, &y), &proof[32..])
+}
+
+#[cfg(all(test, feature = "prover-precompute", not(target_family = "wasm")))]
+#[test]
+fn fixed_folds_match_direct_banderwagon_encoding() -> Result<()> {
+    let original = bases()?;
+    for first in [Fr::ONE, -Fr::ONE, scalar(b"first")] {
+        let mut direct = original.to_vec();
+        let mut fast = direct.clone();
+        for inv in [first, scalar(b"second"), -Fr::ONE] {
+            fast = fold_basis(&fast, inv, first, original);
+            let (left, right) = direct.split_at(direct.len() / 2);
+            direct = left
+                .iter()
+                .zip(right)
+                .map(|(&l, &r)| (l + r * inv).into_affine())
+                .collect();
+            for (&a, &b) in direct.iter().zip(&fast) {
+                assert_eq!(encode(a), encode(b));
+            }
+        }
+    }
+    Ok(())
 }

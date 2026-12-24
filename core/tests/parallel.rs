@@ -125,3 +125,36 @@ fn kzg_empty_and_singleton_openings() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn prepared_openings_across_sparse_and_dense_vectors() -> Result<()> {
+    let pool = |n| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .unwrap()
+    };
+    let (one, four) = (pool(1), pool(4));
+    for p in [Profile::Ipa256, Profile::Kzg4096] {
+        let last = p.slots() - 1;
+        let mut cells = vec![vec![]; p.slots()];
+        for n in [23, 24, 25, 211, 256] {
+            // Use non-contiguous positions including the highest slot.
+            for j in 0..n {
+                cells[last - ((j * 73) & last)] = (j as u64 + 1).to_be_bytes().to_vec();
+            }
+            let root = p.commit(&cells)?;
+            let prepared = p.prepare(&root, Arc::new(cells.clone()))?;
+            for i in [0, last] {
+                let proof = one.install(|| prepared.open(i))?;
+                assert_eq!(proof, four.install(|| prepared.open(i))?);
+                p.verify(&root, i, &cells[i], &proof)?;
+            }
+        }
+        let root = p.commit(&cells)?;
+        let indices = [0, last, 0];
+        let (values, proof) = p.batch_prove(&root, &cells, &indices)?;
+        p.batch_verify(&root, &indices, &values, &proof)?;
+    }
+    Ok(())
+}

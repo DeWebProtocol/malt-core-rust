@@ -73,3 +73,96 @@ pub(crate) fn verify(root: &[u8], i: usize, cell: &[u8], witness: &[u8]) -> Resu
         "invalid KZG opening",
     )
 }
+
+#[cfg(feature = "prover-precompute")]
+pub(super) mod precomputed {
+    use super::*;
+
+    const BITS: usize = 9;
+    const DIGITS: usize = (Fr::MODULUS_BIT_SIZE as usize).div_ceil(BITS);
+    type Row = [G1Affine; DIGITS];
+
+    // Row j stores 2^(BITS*k) times the pinned Lagrange basis point j.
+    // Derive rows lazily, independently of the vector or opening position.
+    fn row(index: usize, base: G1Affine) -> &'static Row {
+        static ROWS: [OnceLock<Box<Row>>; 4096] = [const { OnceLock::new() }; 4096];
+        ROWS[index].get_or_init(|| {
+            let mut point = FsG1Affine(base).to_proj();
+            let mut points = [point; DIGITS];
+            for next in &mut points[1..] {
+                for _ in 0..BITS {
+                    point.dbl_assign();
+                }
+                *next = point;
+            }
+            let mut affine = [FsG1Affine::default(); DIGITS];
+            FsG1Affine::into_affines_loc(&mut affine, &points);
+            Box::new(affine.map(|v| v.0))
+        })
+    }
+
+    fn append_digits(bytes: &mut Vec<u8>, value: Fr) {
+        // BLST consumes each digit as a little-endian two-byte scalar.
+        let mut buffer = 0u128;
+        let mut available = 0;
+        for limb in value.into_bigint().0 {
+            buffer |= (limb as u128) << available;
+            available += 64;
+            while available >= BITS {
+                bytes.extend_from_slice(&((buffer as u16) & ((1 << BITS) - 1)).to_le_bytes());
+                buffer >>= BITS;
+                available -= BITS;
+            }
+        }
+        // The 256-bit representation has four bits left after 28 digits.
+        bytes.extend_from_slice(&(buffer as u16).to_le_bytes());
+    }
+
+    fn partial(base: &[G1Affine], indices: &[usize], values: &[Fr]) -> FsG1 {
+        let len = DIGITS * indices.len();
+        // Just below BLST's nine-bit window threshold, a few zero terms
+        // cost less than processing the high digit in another pass.
+        let capacity = if (1536..2048).contains(&len) {
+            2048
+        } else {
+            len
+        };
+        let mut points = Vec::with_capacity(capacity);
+        let mut bytes = Vec::with_capacity(2 * capacity);
+        for (&index, &value) in indices.iter().zip(values) {
+            points.extend_from_slice(row(index, base[index]));
+            append_digits(&mut bytes, value);
+        }
+        debug_assert_eq!(bytes.len(), 2 * points.len());
+        points.resize(capacity, points[0]);
+        bytes.resize(2 * capacity, 0);
+        FsG1(points.mult(&bytes, BITS))
+    }
+
+    pub(crate) fn opening(
+        base: &[G1Affine],
+        indices: &[usize],
+        coeff: &[Fr],
+        unit: G1Affine,
+        y: Fr,
+    ) -> Result<Vec<u8>> {
+        require(indices.len() == coeff.len(), "MSM length")?;
+        let chunk = indices.len().div_ceil(rayon::current_num_threads()).max(8);
+        let (terms, unit_term) = rayon::join(
+            || {
+                indices
+                    .par_chunks(chunk)
+                    .zip(coeff.par_chunks(chunk))
+                    .map(|(idx, v)| partial(base, idx, v))
+                    .reduce_with(|a, b| a.add_or_dbl(&b))
+                    .unwrap_or_else(FsG1::zero)
+            },
+            || {
+                FsG1Affine(unit)
+                    .to_proj()
+                    .mul(&FsFr::from_u64_arr(&y.into_bigint().0))
+            },
+        );
+        Ok(terms.add_or_dbl(&unit_term).to_bytes().to_vec())
+    }
+}

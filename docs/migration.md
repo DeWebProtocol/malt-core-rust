@@ -44,6 +44,26 @@ BLST's internal pool for other users of that version in the same build.
 Disable `native-kzg` with `--no-default-features -p malt-core` to run the
 arkworks KZG backend on a native target. Native IPA still uses Rayon.
 
+The default `prover-precompute` feature applies only to native builds.
+It retains multiples of the pinned public bases for the process lifetime.
+It stores no caller cells, query results or witnesses. The tables add
+initialization latency on first use. Their memory is separate from the
+per-tree materialization budget.
+
+* With `native-kzg`, the prover uses shifted bases for openings with at
+  least 24 Lagrange terms, including the diagonal term. Each of the 4,096
+  slots initializes independently. At most 4,096 × 29 × 96 bytes (10.875
+  MiB) of affine points are retained. The unit opening is evaluated
+  separately. Smaller openings use full-width scalars.
+* IPA reuses arkworks tables for the first two basis folds. A prover
+  touches 192 of the 256 bases, retaining about 8 MiB of affine points.
+  The optional `ipa-precompute` sparse writer shares the tables and can
+  populate the remaining slots. These estimates exclude allocation
+  overhead and temporary work buffers.
+* Use `cargo test --release --locked -p malt-core --no-default-features
+  --features native-kzg` to test BLST without the prover tables.
+  WebAssembly always skips the native prover tables.
+
 Full builds split work at the root and stage up to 32 child branches at
 a time. All branches share the original logical byte budget. The caller
 receives writes in depth-first slot order, including repeated pages.

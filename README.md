@@ -93,7 +93,15 @@ uses the single-threaded implementation.
 The default `native-kzg` feature uses BLST on native targets. Use
 `default-features = false` on the `malt-core` dependency for the arkworks
 KZG implementation used on WebAssembly. Both paths use the same parameters
-and proof encoding. See [migration notes](docs/migration.md) for details.
+and proof encoding.
+
+Native builds also enable `prover-precompute` by default. Repeated proofs
+reuse tables of public parameters. The first proof pays the initialization
+cost, and the tables stay in memory. For short-lived or memory-constrained
+Rust clients, set `default-features = false, features = ["native-kzg"]`
+on the `malt-core` dependency to retain BLST without the prover tables.
+WebAssembly skips these tables. See [migration notes](docs/migration.md)
+for memory bounds and feature interactions.
 
 ## Checks
 
