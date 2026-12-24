@@ -52,15 +52,24 @@ little-endian Montgomery limbs, independent of native struct padding.
 The tables increase build time and binary size. They contain no caller
 data and are separate from the per-tree materialization budget.
 
+* The native default is `KzgProfile::Precomputed` when `kzg-precompute` is
+  enabled. Constructing the default execution does not build or copy the
+  table. Account for the binary size, resident pages, and worker scratch
+  separately. The first commit also validates and loads the original setup
+  for both KZG modes.
 * With `KzgProfile::Precomputed`, commitments and openings with at least 24 terms use
   shifted bases. The original Lagrange basis supplies the first digit.
   The table supplies 28 further multiples per slot (10.5 MiB). Smaller
-  vectors use full-width scalars. The unit opening file is checked
+  vectors follow the Direct path. The unit opening file is checked
   once and each selected point is decoded on demand. Concurrent openings
   share the caller's Rayon pool. Each worker may retain a contiguous
   scratch buffer of public points for up to 1,024 rows (about 2.72 MiB).
   Larger buffers and scalar bytes are temporary. Native BLST verification
   lazily stores up to 4,096 public slot factors from the checked verifier key.
+* KZG Direct uses the existing BLST kernels without shifted bases. Parallel
+  calls split scalar bytes into ordered columns and combine partial results
+  in positional order. Concurrent openings share the Rayon worker budget.
+  The one-worker path keeps a single full-width call.
 * Embedded IPA Compact uses 256 × 64 × 8 public multiples (8 MiB) for commitments, the
   first pair of proof sums and the first two basis folds. The original
   bases occupy a separate contiguous 16 KiB block and are checked against

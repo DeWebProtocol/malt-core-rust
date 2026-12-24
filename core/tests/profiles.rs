@@ -73,11 +73,13 @@ fn kzg_selection_is_independent() -> Result<()> {
     let direct = Execution::new(IpaProfile::Direct, KzgProfile::Direct)?;
     let selected = Execution::new(IpaProfile::Direct, KzgProfile::Precomputed);
     if cfg!(all(feature = "kzg-precompute", not(target_family = "wasm"))) {
+        assert_eq!(Execution::default().kzg_profile(), KzgProfile::Precomputed);
         let other = selected?;
         assert_eq!(other.ipa_profile(), IpaProfile::Direct);
         compare(Descriptor::map(Profile::Kzg4096), &direct, &other)?;
         compare(Descriptor::list(Profile::Kzg4096), &direct, &other)?;
     } else {
+        assert_eq!(Execution::default().kzg_profile(), KzgProfile::Direct);
         assert!(selected.is_err());
     }
     Ok(())

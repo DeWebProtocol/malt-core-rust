@@ -100,7 +100,7 @@ pub(crate) fn commit<'a>(
         return Ok(backend::precomputed::commit(base, &indices, &s));
     }
     let b: Vec<_> = indices.into_iter().map(|i| base[i]).collect();
-    msm(&b, &s)
+    msm(&b, &s, 1)
 }
 pub(crate) struct Vector {
     pub(super) values: Vec<Fr>,
@@ -127,7 +127,7 @@ pub(crate) fn open(
     _profile: crate::KzgProfile,
     vector: &Vector,
     i: usize,
-    _concurrent: usize,
+    concurrent: usize,
 ) -> Result<Vec<u8>> {
     // Validate the entire pinned file once, then decode only the unit
     // openings actually requested. A single read often touches just one.
@@ -171,12 +171,12 @@ pub(crate) fn open(
     if _profile == crate::KzgProfile::Precomputed
         && indices.len() >= backend::precomputed::MIN_TERMS
     {
-        return backend::precomputed::opening(base, &indices, &coeff, unit, values[i], _concurrent);
+        return backend::precomputed::opening(base, &indices, &coeff, unit, values[i], concurrent);
     }
     let mut b: Vec<_> = indices.iter().map(|&j| base[j]).collect();
     b.push(unit);
     coeff.push(values[i]);
-    msm(&b, &coeff)
+    msm(&b, &coeff, concurrent)
 }
 fn verifier_key() -> Result<&'static [u8]> {
     let data = include_bytes!("../../tests/setup/trusted_setup_verifier.bin");
@@ -212,7 +212,7 @@ fn shifted_basis_matches_full_width_msm() -> Result<()> {
         let proof = backend::precomputed::opening(base, &indices, &values, unit, y, 1)?;
         assert_eq!(
             backend::precomputed::commit(base, &indices, &values),
-            msm(&points, &values)?
+            msm(&points, &values, 1)?
         );
         assert_eq!(
             proof,
@@ -220,7 +220,7 @@ fn shifted_basis_matches_full_width_msm() -> Result<()> {
         );
         points.push(unit);
         values.push(y);
-        assert_eq!(proof, msm(&points, &values)?);
+        assert_eq!(proof, msm(&points, &values, 1)?);
     }
     Ok(())
 }

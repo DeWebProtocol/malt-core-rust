@@ -12,7 +12,7 @@ pub(super) fn point(bytes: &[u8; 96]) -> Result<G1Affine> {
     ))
 }
 
-pub(super) fn msm(b: &[G1Affine], s: &[Fr]) -> Result<Vec<u8>> {
+pub(super) fn msm(b: &[G1Affine], s: &[Fr], _concurrent: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     G1Projective::msm(b, s)
         .map_err(|_| "MSM length")?

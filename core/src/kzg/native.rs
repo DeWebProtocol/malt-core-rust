@@ -18,35 +18,79 @@ pub(super) fn point(bytes: &[u8; 96]) -> Result<G1Affine> {
         .map_err(|_| "invalid KZG setup point")
 }
 
-pub(super) fn msm(b: &[G1Affine], s: &[Fr]) -> Result<Vec<u8>> {
-    Ok(product(b, s)?.to_bytes().to_vec())
+pub(super) fn msm(b: &[G1Affine], s: &[Fr], concurrent: usize) -> Result<Vec<u8>> {
+    Ok(product(b, s, concurrent)?.to_bytes().to_vec())
 }
 pub(super) fn update(root: &[u8], b: &[G1Affine], s: &[Fr]) -> Result<Vec<u8>> {
     Ok(decode(root)?
-        .add_or_dbl(&product(b, s)?)
+        .add_or_dbl(&product(b, s, 1)?)
         .to_bytes()
         .to_vec())
 }
-fn product(b: &[G1Affine], s: &[Fr]) -> Result<FsG1> {
+
+fn scalar_bytes(s: &[Fr]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(s.len() * 32);
+    for v in s {
+        for limb in v.into_bigint().0 {
+            bytes.extend_from_slice(&limb.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+// Split the little-endian scalar columns, keeping BLST's full point set
+// in each call. Each partial sum has its own positional weight, so fold
+// in descending byte order, independently of Rayon scheduling.
+fn columns(points: &[G1Affine], scalars: &[Fr], parts: usize) -> FsG1 {
+    let bytes = scalar_bytes(scalars);
+    let sums = crate::parallel::map(parts, |i| {
+        let start = 32 * i / parts;
+        let end = 32 * (i + 1) / parts;
+        let width = end - start;
+        let mut slice = Vec::with_capacity(points.len() * width);
+        for scalar in bytes.chunks_exact(32) {
+            slice.extend_from_slice(&scalar[start..end]);
+        }
+        let bits = width * 8 - usize::from(end == 32);
+        (FsG1(points.mult(&slice, bits)), width * 8)
+    });
+    let mut sums = sums.into_iter().rev();
+    let (mut total, _) = sums.next().unwrap();
+    for (term, shift) in sums {
+        for _ in 0..shift {
+            total.dbl_assign();
+        }
+        total.add_or_dbl_assign(&term);
+    }
+    total
+}
+
+fn product(b: &[G1Affine], s: &[Fr], concurrent: usize) -> Result<FsG1> {
     require(b.len() == s.len(), "MSM length")?;
-    // Use the serial kernel per chunk to avoid a second thread pool.
-    // Avoid scheduling a separate task for each sparse term.
-    let chunk = b.len().div_ceil(rayon::current_num_threads()).max(12);
-    let result = b
-        .par_chunks(chunk)
+    // Paired List openings and independent batch jobs already share this pool.
+    let workers = rayon::current_num_threads().div_ceil(concurrent);
+    Ok(direct_product(b, s, workers))
+}
+
+fn direct_product(b: &[G1Affine], s: &[Fr], workers: usize) -> FsG1 {
+    if b.is_empty() {
+        return FsG1::zero();
+    }
+    if workers == 1 || b.len() < 4 {
+        return FsG1(b.mult(&scalar_bytes(s), 255));
+    }
+    // Use at least four scalar bytes per column. Above eight workers,
+    // divide large point sets first to bound the number of serial folds.
+    let groups = workers.div_ceil(8);
+    let chunk = b.len().div_ceil(groups).max(32);
+    if chunk >= b.len() {
+        return columns(b, s, workers.min(8));
+    }
+    b.par_chunks(chunk)
         .zip(s.par_chunks(chunk))
-        .map(|(points, values)| {
-            let mut scalars = Vec::with_capacity(values.len() * 32);
-            for v in values {
-                for limb in v.into_bigint().0 {
-                    scalars.extend_from_slice(&limb.to_le_bytes());
-                }
-            }
-            FsG1(points.mult(&scalars, 255))
-        })
+        .map(|(points, values)| columns(points, values, workers / groups))
         .reduce_with(|a, b| a.add_or_dbl(&b))
-        .unwrap_or_else(FsG1::zero);
-    Ok(result)
+        .unwrap()
 }
 
 fn decode(bytes: &[u8]) -> Result<FsG1> {
@@ -220,5 +264,43 @@ pub(super) mod precomputed {
             },
         );
         Ok(terms.add_or_dbl(&unit_term).to_bytes().to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_ff::{Field, Zero};
+
+    #[test]
+    fn direct_matches_unsplit_blst() -> Result<()> {
+        let bases = super::super::bases()?;
+        let values: Vec<_> = (0..257u32)
+            .map(|i| match i % 7 {
+                0 => Fr::zero(),
+                1 => Fr::ONE,
+                2 => -Fr::ONE,
+                3 => Fr::from(u64::MAX),
+                _ => super::super::scalar(&i.to_le_bytes()),
+            })
+            .collect();
+        for n in [1, 3, 4, 23, 24, 31, 32, 33, 65, 129, 257] {
+            let (b, s) = (&bases[..n], &values[..n]);
+            let expected = FsG1(b.mult(&scalar_bytes(s), 255));
+            for parts in [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 24] {
+                assert_eq!(
+                    direct_product(b, s, parts),
+                    expected,
+                    "{n} terms with {parts} workers"
+                );
+            }
+        }
+        assert_eq!(
+            direct_product(&bases[..65], &[Fr::zero(); 65], 16),
+            FsG1::zero()
+        );
+        assert_eq!(product(&[], &[], 1)?, FsG1::zero());
+        assert!(product(&bases[..1], &[], 1).is_err());
+        Ok(())
     }
 }

@@ -152,7 +152,11 @@ fn example() -> Result<()> {
 | `KzgProfile::Precomputed` | 10.5 MiB | Requires native `kzg-precompute` |
 
 The default native build selects Compact and Precomputed. WebAssembly
-defaults to Direct for both. Clone an execution to share its tables.
+defaults to Direct for both. KZG Precomputed needs no startup table build
+or external file. Cargo embeds the read-only table in the binary. First
+use touches the required pages and can allocate worker scratch space.
+See the [memory details](docs/migration.md) when sizing worker pools.
+Clone an execution to share its tables.
 Create Fast once per service and measure its initialization cost and
 resident memory before deploying it. Use `exec.writer(state)` for retained
 edits and `exec.prove_many(...)` or `exec.execute(...)` for queries.
