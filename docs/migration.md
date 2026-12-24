@@ -119,9 +119,10 @@ The cache does not carry over to an unrelated request.
   of immutable vectors. Updates copy affected 32-slot blocks along
   changed paths and share the others. Lookup materializes a flat view
   on demand, which can remain resident alongside a retained vector.
-  For up to eight changed slots on an existing validated vector, both
-  commitment backends apply the scalar differences to the old commitment.
-  Larger changes use a full commitment. Storage edits still recompute
+  Both commitment backends apply scalar differences to an existing
+  validated commitment for up to eight changed slots. They also do so for
+  nine to 32 changes when at least four times as many slots remain
+  populated. Other edits use a full commitment. Storage edits still recompute
   and check every loaded source commitment before deriving a candidate.
   Truncation visits removed bindings. Height changes move List metadata
   between root levels. Complete state replacement still compares all

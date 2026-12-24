@@ -25,10 +25,16 @@ impl Profile {
         previous: impl Iterator<Item = &'a Vec<u8>>,
         next: impl Iterator<Item = &'a Vec<u8>> + Clone,
     ) -> Result<Vec<u8>> {
+        // Appending eight values can also change the List length. Allow
+        // larger edits on populated nodes, but bound temporary storage
+        // and avoid processing many differences for a nearly empty node.
+        const MAX_CHANGES: usize = 32;
         let mut changes = Vec::new();
+        let mut populated = 0;
         for (i, (before, after)) in previous.zip(next.clone()).enumerate() {
+            populated += usize::from(!after.is_empty());
             if before != after {
-                if changes.len() == 8 {
+                if changes.len() == MAX_CHANGES {
                     return self.commit_iter(next);
                 }
                 changes.push((i, before.as_slice(), after.as_slice()));
@@ -36,6 +42,9 @@ impl Profile {
         }
         if changes.is_empty() {
             return Ok(root.to_vec());
+        }
+        if changes.len() > 8 && 4 * changes.len() > populated {
+            return self.commit_iter(next);
         }
         match self {
             Ipa256 => ipa::update(root, &changes),

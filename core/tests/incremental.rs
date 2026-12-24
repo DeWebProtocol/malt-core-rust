@@ -108,6 +108,40 @@ fn list_shared_pages_growth_shrink_and_sparse_tail() {
 }
 
 #[test]
+fn edit_sizes_across_recommit_thresholds_match_rebuilds() {
+    for p in [Profile::Ipa256, Profile::Kzg4096] {
+        let old = Cid::raw(b"before");
+        let new = Cid::raw(b"after");
+        for (size, counts) in [(16u64, &[9u64][..]), (160, &[8, 9, 16, 32, 33][..])] {
+            let mut state = State::new(Descriptor::list(p));
+            for i in 0..size {
+                state.insert(i.to_be_bytes(), old.clone());
+            }
+            let base = Writer::build(state.clone()).unwrap();
+            for &n in counts {
+                let mut expected = state.clone();
+                let changes = (0..n)
+                    .map(|i| {
+                        expected.entries[i as usize].target = new.clone();
+                        edit(i.to_be_bytes(), Some(&old), Some(&new))
+                    })
+                    .collect();
+                let delta = Delta {
+                    changes,
+                    ..Default::default()
+                };
+                let root = expected.build(&mut Nodes::default()).unwrap();
+                assert_eq!(base.apply(&delta).unwrap().root(), &root);
+                assert_eq!(
+                    tree::apply(base.root(), &delta, base.nodes(), &mut Nodes::default()).unwrap(),
+                    root
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn successive_sparse_batches_match_complete_states() {
     for p in [Profile::Ipa256, Profile::Kzg4096] {
         let n = p.slots() as u64;
