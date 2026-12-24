@@ -35,3 +35,30 @@ fn encoded_nodes() {
     assert!(store.get_node(&r).is_err());
     assert_eq!(path("//a///b/").unwrap(), "a/b")
 }
+
+#[test]
+fn encoded_map_update_only_emits_changed_nodes() {
+    use malt_core::writer::{Change, Delta};
+    let store = || Encoded {
+        scope: "scope".into(),
+        store: Memory::default(),
+    };
+    let (mut base, mut out) = (store(), store());
+    let mut state = State::new(Descriptor::map(Profile::Ipa256));
+    let original = Cid::raw(b"first");
+    let next = Cid::raw(b"second");
+    state.insert(b"x", original.clone());
+    let root = state.build(&mut base).unwrap();
+    let delta = Delta {
+        changes: vec![Change {
+            label: b"x".to_vec(),
+            before: Some(original.to_string()),
+            after: Some(next.to_string()),
+        }],
+        ..Default::default()
+    };
+    let updated = tree::apply(&root, &delta, &base, &mut out).unwrap();
+    assert_eq!(snapshot(&root, &base, 1).unwrap(), state);
+    state.entries[0].target = next;
+    assert_eq!(snapshot(&updated, &out, 1).unwrap(), state);
+}

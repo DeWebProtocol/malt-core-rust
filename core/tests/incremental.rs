@@ -152,6 +152,8 @@ fn successive_sparse_batches_match_complete_states() {
                 ..Delta::default()
             };
             let updated = w.apply(&delta).unwrap();
+            let local = tree::apply(w.root(), &delta, w.nodes(), &mut Nodes::default()).unwrap();
+            assert_eq!(&local, updated.root());
             assert_eq!(updated.export(), w.update(s.clone()).unwrap().export());
             let rebuilt = Writer::build(s.clone()).unwrap();
             assert_eq!(updated.export().nodes, rebuilt.export().nodes);

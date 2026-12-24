@@ -81,6 +81,7 @@ impl Cid {
         Ok((d, r))
     }
 }
+/// CIDv1 uses lowercase unpadded Base32. CIDv0 retains its bare Base58BTC form.
 impl fmt::Display for Cid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use multibase::Base;
@@ -97,7 +98,18 @@ impl FromStr for Cid {
         let bytes = if s.starts_with("Qm") && s.len() == 46 {
             multibase::Base::Base58Btc.decode(s)
         } else {
-            multibase::decode(s).map(|(_, bytes)| bytes)
+            // Match the text encodings accepted by Go Core's go-multibase.
+            use multibase::Base;
+            let base = Base::from_code(s.chars().next().ok_or("empty CID")?)
+                .map_err(|_| "invalid CID text")?;
+            require(
+                !matches!(
+                    base,
+                    Base::Base8 | Base::Base10 | Base::Base32Z | Base::Base45
+                ),
+                "unsupported CID encoding",
+            )?;
+            base.decode(&s[base.code().len_utf8()..])
         }
         .map_err(|_| "invalid CID text")?;
         Self::from_bytes(&bytes)

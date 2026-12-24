@@ -125,3 +125,32 @@ fn identity_and_routes() {
         assert!(wire::verify(&q, &wire[..]).unwrap().binding.is_none());
     }
 }
+
+#[test]
+fn cid_text_defaults_and_go_input_encodings() {
+    use multibase::Base::*;
+    let cid = Cid::raw(b"1");
+    let canonical = "bafkreidlq2zhh7zu7tqz224aj37vup2xi6w2j2vcf4outqa6klo3pb23jm";
+    assert_eq!(cid.to_string(), canonical);
+    for base in [
+        Base32Lower,
+        Base32Upper,
+        Base58Btc,
+        Base16Lower,
+        Base256Emoji,
+    ] {
+        let alternative = multibase::encode(base, cid.bytes());
+        let parsed = alternative.parse::<Cid>().unwrap();
+        assert_eq!(parsed.to_string(), canonical);
+        assert_eq!(
+            json::encode(&parsed).unwrap(),
+            format!(r#"{{"/":"{canonical}"}}"#).as_bytes()
+        );
+    }
+    for base in [Base8, Base10, Base32Z, Base45] {
+        assert!(multibase::encode(base, cid.bytes()).parse::<Cid>().is_err());
+    }
+    let v0 = Cid::from_bytes(&cid.bytes()[2..]).unwrap();
+    assert!(v0.to_string().starts_with("Qm"));
+    assert_eq!(v0.to_string().parse::<Cid>().unwrap(), v0);
+}

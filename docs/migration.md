@@ -44,6 +44,14 @@ diff -r protocol/schemas ../malt-core-rust/core/schemas
 * The [CUDA crate](../accelerators/cuda/README.md) implements the optional
   KZG opening interface. Its single stream does not replicate the Go
   microbatch scheduler. Device correctness and throughput need hardware tests.
+* For an existing Root backed by on-demand storage, use `tree::apply`
+  with the same `writer::Delta` used for a retained writer. The List helpers
+  accept typed targets, truncation counts and payloads. Every fetched vector
+  is checked against its reference. Only reachable edits are emitted, children
+  first, after the input checks pass. The caller owns atomic persistence and
+  decides whether to accept the resulting candidate Root. These operations
+  use the Rust SDK's storage traits directly. The byte host keeps its
+  retained-writer interface.
 * Writers retain persistent ordered bindings and a reference-counted index
   of immutable vectors. Delta application and append copy changed paths.
   Truncation visits removed bindings. Height changes move List metadata

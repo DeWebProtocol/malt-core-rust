@@ -24,6 +24,7 @@ malt-core = { path = "../malt-core-rust/core" }
 | Select V=0 Root, derivation and VC profile | `Descriptor::{map,direct_map,list}`, `Profile::{Kzg4096,Ipa256}`, `Cid`, `NodeRef` |
 | Commit and open vectors | `Profile::{commit,replace,prepare,prove,verify,batch_prove,batch_verify}` |
 | Build, load and recover one tree | `tree::{State,Lookup,Updater,Nodes,snapshot}`, `encoded::Encoded` |
+| Edit Maps and Lists directly from a Root and a node store | `tree::{apply,append,truncate,set_payload}` |
 | Resolve paths, prove presence, absence and ranges | `query::{Request,execute,execute_with_roots,verify,read_metadata,RangeVerifier}` |
 | Transfer and verify evidence | `wire::{encode,decode,verify}`, `hybrid::{Policy,prove,verify}` |
 | Retain branches, export and import candidates | `writer::{Writer,Session,Delta,Candidate,Batch,Receipt}` |
@@ -38,6 +39,40 @@ Use `Candidate::encode` to enforce both decoded and wire size limits.
 `Receipt::validate` binds the acknowledgement to the structural batch digest.
 Call `Batch::validate` separately to check every materialization. Authorization, durable
 transactions, publication and acceptance of a new Root stay with the host.
+
+## Editing from storage
+
+Pass a selected Root, a `writer::Delta`, a `tree::Lookup` and a separate
+`tree::Updater` to `tree::apply`. For example, to replace one Map binding
+with a checked previous target:
+
+```rust
+use malt_core::{tree, writer::{Change, Delta}, Cid, Result};
+
+fn replace_report(root: &Cid, old: &Cid, new: &Cid,
+                  source: &dyn tree::Lookup, out: &mut dyn tree::Updater) -> Result<Cid> {
+    let delta = Delta {
+        changes: vec![Change {
+            label: b"report.txt".to_vec(),
+            before: Some(old.to_string()),
+            after: Some(new.to_string()),
+        }],
+        ..Delta::default()
+    };
+    tree::apply(root, &delta, source, out)
+}
+```
+
+A lookup returns complete vectors on affected paths. Unchanged subtrees
+remain referenced in the base store. Keep that store available alongside
+the output. A List tail deletion or truncation can also read the rightmost
+surviving path. See the [partial storage tests](core/tests/partial.rs).
+Use `Writer::recover` when a complete retained writer is needed.
+
+CIDv1 text defaults to lowercase unpadded Base32. CIDv0 retains its
+`Qm` representation. Input parsing accepts the multibase encodings
+supported by the target Go Core revision. Canonical Root fields still
+require their exact text representation.
 
 ## Integration
 

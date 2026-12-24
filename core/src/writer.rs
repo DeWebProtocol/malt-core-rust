@@ -83,6 +83,50 @@ impl Default for Delta {
         }
     }
 }
+impl Change {
+    pub(crate) fn replacement(&self, actual: Option<&Cid>) -> Result<Option<Cid>> {
+        let expected = self.before.as_deref().map(str::parse::<Cid>).transpose()?;
+        require(actual == expected.as_ref(), "unexpected old target")?;
+        self.after.as_deref().map(str::parse).transpose()
+    }
+}
+impl Delta {
+    pub(crate) fn ordered(&self, d: Descriptor) -> Result<Vec<(Coordinate, &Change)>> {
+        require(
+            self.profile == DELTA && self.changes.len() <= 1 << 20,
+            "invalid delta",
+        )?;
+        require(
+            d.layout == Layout::List || self.count.is_none() && self.payload_cid.is_none(),
+            "Map cannot have List metadata",
+        )?;
+        let mut changes = Vec::with_capacity(self.changes.len());
+        for c in &self.changes {
+            let k = d.coordinate(&c.label)?;
+            require(c.before.is_some() || c.after.is_some(), "empty change")?;
+            if let Coordinate::Index(i) = k {
+                require(
+                    i < self.count.unwrap_or(u64::MAX),
+                    "change outside List extent",
+                )?;
+            }
+            changes.push((k, c));
+        }
+        changes.sort_unstable_by_key(|&(k, _)| k);
+        require(
+            changes.windows(2).all(|pair| pair[0].0 != pair[1].0),
+            "duplicate coordinate",
+        )?;
+        Ok(changes)
+    }
+    pub(crate) fn payload(&self, old: Option<&Cid>) -> Result<Option<Cid>> {
+        match self.payload_cid.as_deref() {
+            None => Ok(old.cloned()),
+            Some("") => Ok(None),
+            Some(s) => Ok(Some(s.parse()?)),
+        }
+    }
+}
 fn canonical(s: &str) -> Result<Cid> {
     let c: Cid = s.parse()?;
     c.root()?;
@@ -305,14 +349,7 @@ impl Writer {
     }
     pub fn apply(&self, delta: &Delta) -> Result<Self> {
         let d = self.index.descriptor;
-        require(
-            delta.profile == DELTA && delta.changes.len() <= 1 << 20,
-            "invalid delta",
-        )?;
-        require(
-            d.layout == Layout::List || delta.count.is_none() && delta.payload_cid.is_none(),
-            "Map cannot have List metadata",
-        )?;
+        let changes = delta.ordered(d)?;
         let mut index = self.index.clone();
         let mut changed = Vec::new();
         if let Some(n) = delta.count {
@@ -321,40 +358,20 @@ impl Writer {
                 changed.push(key);
             }
         }
-        let mut seen = HashSet::new();
-        for c in &delta.changes {
-            let k = d.coordinate(&c.label)?;
-            require(
-                seen.insert(k) && (c.before.is_some() || c.after.is_some()),
-                "duplicate or empty change",
-            )?;
-            if let Coordinate::Index(i) = k {
-                require(
-                    i < delta.count.unwrap_or(u64::MAX),
-                    "change outside List extent",
-                )?
-            }
+        for (k, c) in changes {
             let old = self.index.entries.get(&k);
             require(
                 old.is_none_or(|e| e.label == c.label),
                 "coordinate collision",
             )?;
-            let expected = c.before.as_deref().map(str::parse::<Cid>).transpose()?;
-            require(
-                old.map(|e| &e.target) == expected.as_ref(),
-                "unexpected old target",
-            )?;
-            if let Some(new) = &c.after {
-                index.set(
-                    k,
-                    Some(Entry {
-                        label: c.label.clone(),
-                        target: new.parse()?,
-                    }),
-                );
-            } else {
-                index.set(k, None);
-            }
+            let target = c.replacement(old.map(|e| &e.target))?;
+            index.set(
+                k,
+                target.map(|target| Entry {
+                    label: c.label.clone(),
+                    target,
+                }),
+            );
             changed.push(k);
         }
         if let Some(n) = delta.count {
@@ -365,11 +382,7 @@ impl Writer {
                 )?
             }
         }
-        index.payload = match delta.payload_cid.as_deref() {
-            None => self.index.payload.clone(),
-            Some("") => None,
-            Some(s) => Some(s.parse()?),
-        };
+        index.payload = delta.payload(self.index.payload.as_ref())?;
         index.finish(self, changed)
     }
     pub fn charge(&self) -> u64 {
