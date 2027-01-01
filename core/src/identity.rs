@@ -53,6 +53,30 @@ impl Cid {
         }
         Ok(Self(raw[..raw.len() - input.len()].to_vec()))
     }
+    /// Portable raw identity Map terminals use one byte for the length.
+    pub const MAX_INLINE_BYTES: usize = 64;
+
+    /// Encode a self-contained, public terminal at an eligible Map label.
+    /// Non-membership proofs can disclose these bytes to other readers.
+    pub fn inline_raw(data: &[u8]) -> Result<Self> {
+        require(
+            data.len() <= Self::MAX_INLINE_BYTES,
+            "oversized inline raw value",
+        )?;
+        let mut bytes = vec![1, 0x55, 0, data.len() as u8];
+        bytes.extend_from_slice(data);
+        Ok(Self(bytes))
+    }
+
+    /// Interpret an eligible terminal after checking the original binding.
+    /// Some(&[]) is an empty value. A Root or ordinary reference returns None.
+    pub fn inline_bytes(&self) -> Option<&[u8]> {
+        let [1, 0x55, 0, size, data @ ..] = self.bytes() else {
+            return None;
+        };
+        (data.len() <= Self::MAX_INLINE_BYTES && data.len() == usize::from(*size)).then_some(data)
+    }
+
     pub fn raw(data: &[u8]) -> Self {
         let mut bytes = vec![1, 0x55, 18, 32];
         bytes.extend(Sha256::digest(data));
